@@ -1,0 +1,108 @@
+/// What was dictated: a line of JSON each, the last one at the end, so that one more costs nothing however many there are.
+namespace dictation.app
+
+/// When, in seconds since 1970, in which app, what was written, what was heard, and how long it was spoken.
+@derive(std.Json, Eq)
+pub struct Said { pub at: i64 = 0, pub app: str = "", pub text: str = "", pub heard: str = "", pub language: str = "", pub spoken_ms: u64 = 0 }
+
+fn diary_file() -> str needs { std.sys.Env } { "${own_folder()}/dictations.jsonl" }
+fn diary_bytes() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.read(diary_file()) catch { _ => [] } }
+
+/// The line that begins at `a`: what it says, and where the next one begins.
+fn line_at(b: [u8], a: u64) -> (Option<Said>, u64) {
+    let z = std.bytes.find_byte(b, a, b.len(), 10)
+    (try { .Some(std.json.decode<Said>(std.text.from_utf8_lossy(b[a..z]))?) } catch { _ => .None }, std.num.min(z + 1, b.len()))
+}
+/// Backwards from `z`, where a line ends: where it begins.
+fn line_start(b: [u8], z: u64) -> u64 { let a = z; while a > 0 && b[a - 1] != 10 { a -= 1 }; a }
+
+/// All of them, the newest first.
+pub fn diary() -> Vec<Said> needs { std.sys.Env, std.sys.Fs } {
+    let all: Vec<Said> = []
+    let b = diary_bytes()
+    let a: u64 = 0
+    while a < b.len() { let (s, next) = line_at(b, a); if s is .Some(x) { all.push(x.clone()) }; a = next }
+    all.reverse()
+    all
+}
+fn last_said() -> Option<Said> needs { std.sys.Env, std.sys.Fs } {
+    let b = diary_bytes()
+    if b.len() < 2 { return .None }
+    line_at(b, line_start(b, b.len() - 1)).0
+}
+
+/// One more, and those that are too old leave.
+fn remember(s: Said, days: i64, now: i64) needs { std.sys.Env, std.sys.Fs } {
+    let path = diary_file()
+    std.sys.Fs.make_dir_all(own_folder()) catch { _ => return }
+    try {
+        let f = std.sys.Fs.open(path, .Append)?
+        std.sys.Fs.write_all(f, std.bytes.of_str("${std.json.encode(s)}\n").view_of()) catch { _ => {} }
+        std.sys.Fs.close(move f)?
+    } catch { _ => return }
+    // The oldest is the first: nothing is read further while it may stay.
+    if days > 0 { let b = diary_bytes(); if line_at(b, 0).0 is .Some(x) { if now - x.at >= days * 86400 { save_diary(diary(), days, now) } } }
+}
+/// These alone, the newest first; those that are too old are forgotten.
+fn save_diary(all: Vec<Said>, days: i64, now: i64) needs { std.sys.Env, std.sys.Fs } {
+    let out = ""
+    let i = all.len()
+    while i > 0 { i -= 1; if days < 0 || days > 0 && now - all[i].at < days * 86400 { out.push("${std.json.encode(all[i])}\n") } }
+    keep("dictations.jsonl", out)
+}
+/// When the dictations were last written; 0 when there are none.
+fn diary_time() -> i64 needs { std.sys.Env, std.sys.Fs } { let s = std.sys.Fs.stat(diary_file()) catch { _ => return 0 }; s.modified.ns }
+
+/// Whether it holds `words`, given in small letters.
+fn Said.holds(s: Said, words: str) -> bool { words.len() == 0 || std.text.lower(s.text).contains(words) || std.text.lower(s.app).contains(words) }
+/// Those that hold `words`, given in small letters, the newest first; all of them for none.
+pub fn found(words: str) -> Vec<Said> needs { std.sys.Env, std.sys.Fs } { found_in(diary_bytes(), words) }
+/// Only lines with the longest plain part of the words are read whole: looking for it is much quicker than reading.
+fn found_in(b: [u8], words: str) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let w = std.bytes.of_str(words)
+    let q = w.view_of()
+    let (from, long, run) = (0u64, 0u64, 0u64)
+    for i in 0..q.len { run = if plain_byte(q[i]) { run + 1 } else { 0 }; if run > long { long = run; from = i + 1 - run } }
+    let part = q[from..from + long]
+    // The letter to look for first is the rarest one.
+    let k: u64 = 0
+    for i in 0..long { if common(part[i]) < common(part[k]) { k = i } }
+    let a: u64 = 0
+    while a < b.len {
+        if long > 0 {
+            let up = if part[k] >= 97 { part[k] - 32 } else { part[k] }
+            let at = a + k
+            let hit = false
+            while at < b.len {
+                at = std.bytes.find_byte2(b, at, b.len, part[k], up)
+                if at + long - k > b.len { break }
+                hit = true
+                for i in 0..long { let c = b[at - k + i]; if (if c >= 65 && c <= 90 { c + 32 } else { c }) != part[i] { hit = false; break } }
+                if hit { break }
+                at += 1
+            }
+            if !hit { break }
+            a = line_start(b, at)
+        }
+        let (s, next) = line_at(b, a)
+        if s is .Some(x) { if x.holds(words) { out.push(x.clone()) } }
+        a = next
+    }
+    out.reverse()
+    out
+}
+fn plain_byte(c: u8) -> bool { c >= 97 && c <= 122 || c >= 48 && c <= 57 }
+/// How common a letter is in what people say, roughly.
+fn common(c: u8) -> u64 { let order = std.bytes.of_str("zwkxqj0123456789hygbfvpmdcoulitnrase"); let v = order.view_of(); for i in 0..v.len { if v[i] == c { return i } }; 99 }
+
+test "words are found whatever their capitals" {
+    let lines = ""
+    for t in ["Bonjour Zoé", "l'ÉTÉ dernier", "un zèbre", "Zut alors"] { lines.push("${std.json.encode(Said { text: t.clone(), app: "Kate" })}\n") }
+    let b = std.bytes.of_str(lines)
+    assert found_in(b.view_of(), "zut").len() == 1
+    assert found_in(b.view_of(), "été").len() == 1
+    assert found_in(b.view_of(), "zoé").len() == 1
+    assert found_in(b.view_of(), "kate").len() == 4 && found_in(b.view_of(), "")[0].text == "Zut alors"
+    assert found_in(b.view_of(), "text").len() == 0 && found_in(b.view_of(), "zz").len() == 0
+}

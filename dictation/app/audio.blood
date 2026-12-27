@@ -1,0 +1,151 @@
+/// The sound of a file, as the engine wants it: 16000 a second, one channel. WAV files are read here; the others go through
+/// `ffmpeg` when it is there, or `afconvert`, which every Mac has.
+namespace dictation.app
+
+pub const RATE: u64 = 16000
+
+@derive(Eq, Show)
+pub enum Unheard { NoFile, NoReader, Broken }
+
+pub fn sound_of(path: str) -> Vec<f32> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Unheard } {
+    let b = std.sys.Fs.read(path) catch { _ => fail Unheard.NoFile }
+    if of_wav(b) is .Some(x) { return x }
+    b.clear()
+    match std.sys.which("ffmpeg", .AllowScripts) {
+        .Some(ffmpeg) => {
+            let c = std.sys.command(ffmpeg)
+            c.args = ["-nostdin", "-v", "error", "-i", path.clone(), "-f", "wav", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-"]
+            of_wav(spoken_by(c)) ?? fail Unheard.Broken
+        }
+        .None => {
+            if std.os.target() != .MacOs { fail Unheard.NoReader }
+            let to = "${own_folder()}/reading.wav"
+            std.sys.Fs.make_dir_all(own_folder()) catch { _ => {} }
+            let c = std.sys.command("/usr/bin/afconvert")
+            c.args = ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path.clone(), to.clone()]
+            let _ = spoken_by(c)
+            let x = of_wav(std.sys.Fs.read(to) catch { _ => fail Unheard.Broken })
+            std.sys.Fs.remove(to) catch { _ => {} }
+            x ?? fail Unheard.Broken
+        }
+    }
+}
+/// All that a program says.
+fn spoken_by(c: std.sys.Command) -> Vec<u8> needs { std.sys.Process, std.sys.Clock } {
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) catch { _ => return [] }
+    child.close_stdin()
+    let all: Vec<u8> = []
+    let some = std.bytes.Bytes.new()
+    loop {
+        some.clear()
+        let n = child.read_stdout_within(mut some, 60000000000) catch { _ => 0 }
+        if n == 0 { break }
+        for x in some.view_of() { all.push(x) }
+    }
+    let _ = try child.close()
+    all
+}
+
+fn number(b: [u8], at: u64, bytes: u64) -> u64 { let n: u64 = 0; for i in 0..bytes { n |= b[at + i].to_u64() << (8 * i) }; n }
+
+/// `.None`: no WAV file, or one of a kind that is not read here.
+fn of_wav(b: [u8]) -> Option<Vec<f32>> {
+    if b.len() < 12 || number(b, 0, 4) != 0x46464952 || number(b, 8, 4) != 0x45564157 { return .None }
+    let at: u64 = 12
+    let (kind, channels, rate, bits): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    while at + 8 <= b.len() {
+        let (name, size) = (number(b, at, 4), number(b, at + 4, 4))
+        at += 8
+        if name == 0x20746d66 && at + 16 <= b.len() {
+            kind = number(b, at, 2); channels = number(b, at + 2, 2); rate = number(b, at + 4, 4); bits = number(b, at + 14, 2)
+            if kind == 0xfffe && size >= 26 && at + 26 <= b.len() { kind = number(b, at + 24, 2) }
+        }
+        if name == 0x61746164 {
+            let good = kind == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32) || kind == 3 && bits == 32
+            if !good || channels == 0 || rate < 4000 || rate > 400000 { return .None }
+            // A program that writes to a pipe does not know the size yet: then it goes to the end.
+            let end = std.num.min(at + size, b.len())
+            let (one, step) = (bits / 8, bits / 8 * channels)
+            let out: Vec<f32> = []
+            while at + step <= end {
+                let sum: f32 = 0.0
+                for c in 0..channels { sum += value(b, at + c * one, bits, kind) }
+                out.push(sum / channels.to_f32())
+                at += step
+            }
+            return .Some(at_rate(move out, rate))
+        }
+        at += size + (size & 1)
+    }
+    .None
+}
+fn value(b: [u8], at: u64, bits: u64, kind: u64) -> f32 {
+    let n = number(b, at, bits / 8)
+    if kind == 3 { let x = std.f32.from_bits(n.to_u32()); return if std.f32.is_finite(x) { x } else { 0.0 } }
+    if bits == 8 { return (n.to_f32() - 128.0) / 128.0 }
+    let half: u64 = 1 << (bits - 1)
+    (if n >= half { n.to_f32() - 2.0 * half.to_f32() } else { n.to_f32() }) / half.to_f32()
+}
+
+fn shared(a: u64, b: u64) -> u64 { let (x, y) = (a, b); while y > 0 { let r = x % y; x = y; y = r }; x }
+
+/// The same sound at 16000 a second, without what such a sound cannot hold.
+fn at_rate(move x: Vec<f32>, rate: u64) -> Vec<f32> {
+    if rate == RATE || x.len() == 0 { return x }
+    let g = shared(rate, RATE)
+    let (up, down) = (RATE / g, rate / g)
+    let cut = if rate > RATE { RATE.to_f64() / rate.to_f64() * 0.94 } else { 0.94 }
+    let reach = std.f64.ceil(16.0 / cut).to_u64()
+    let width = reach * 2
+    // One filter for each place a sample may fall between two others.
+    let filters: Vec<f32> = []
+    for p in 0..up {
+        let sum: f64 = 0.0
+        let from = filters.len()
+        for i in 0..width {
+            let t = i.to_f64() - (reach - 1).to_f64() - p.to_f64() / up.to_f64()
+            let a = t * cut * 3.141592653589793
+            let near = std.f64.abs(t) / reach.to_f64()
+            let w = if near >= 1.0 { 0.0 } else { 0.5 + 0.5 * std.f64.cos(3.141592653589793 * near) }
+            let v = (if std.f64.abs(a) < 0.000001 { 1.0 } else { std.f64.sin(a) / a }) * w
+            sum += v
+            filters.push(v.to_f32())
+        }
+        for i in 0..width { filters[from + i] /= sum.to_f32() }
+    }
+    // Silence on both sides, so that every sample has its neighbours.
+    let wide = Vec.filled<f32>(reach - 1, 0.0)
+    for s in x { wide.push(s) }
+    for _ in 0..width { wide.push(0.0) }
+    let count = (x.len() * up + down - 1) / down
+    let out: Vec<f32> = []
+    for i in 0..count {
+        let (at, p) = (i * down / up, i * down % up)
+        let (sound, filter) = (wide[at..at + width], filters[p * width..(p + 1) * width])
+        let sum: f32 = 0.0
+        for k in 0..width { sum += sound[k] * filter[k] }
+        out.push(sum)
+    }
+    out
+}
+
+fn tone(rate: u64, hertz: f64, n: u64) -> Vec<f32> { let out: Vec<f32> = []; for i in 0..n { out.push(std.f64.sin(6.283185307179586 * hertz * i.to_f64() / rate.to_f64()).to_f32()) }; out }
+test "a sound keeps its shape at another rate, and what cannot be held leaves" {
+    for rate in [8000u64, 44100, 48000] {
+        let y = at_rate(tone(rate, 440.0, rate / 2), rate)
+        let want = tone(RATE, 440.0, RATE / 2)
+        assert y.len() == want.len()
+        for i in 400..y.len() - 400 { assert std.f32.abs(y[i] - want[i]) < 0.01 }
+    }
+    let high = at_rate(tone(48000, 11000.0, 24000), 48000)
+    for i in 400..high.len() - 400 { assert std.f32.abs(high[i]) < 0.01 }
+}
+fn put(mut b: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { b.push((n >> (8 * i) & 255).to_u8()) } }
+test "a WAV file with two channels becomes one" {
+    let b: Vec<u8> = []
+    put(mut b, 0x46464952, 4); put(mut b, 0, 4); put(mut b, 0x45564157, 4)
+    put(mut b, 0x20746d66, 4); put(mut b, 16, 4); put(mut b, 1, 2); put(mut b, 2, 2); put(mut b, 16000, 4); put(mut b, 64000, 4); put(mut b, 4, 2); put(mut b, 16, 2)
+    put(mut b, 0x61746164, 4); put(mut b, 8, 4); put(mut b, 0x4000, 2); put(mut b, 0, 2); put(mut b, 0xc000, 2); put(mut b, 0xc000, 2)
+    assert (of_wav(b) ?? []) == [0.25f32, 0.0 - 0.5]
+    assert of_wav(b[..20]) is .None
+}

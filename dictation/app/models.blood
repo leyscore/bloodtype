@@ -1,0 +1,87 @@
+/// The models that hear. TinyASR is the one of the app: small, a pack a language. A person may fetch another one, heavier,
+/// that knows its languages all at once. The languages it does not know stay with TinyASR.
+namespace dictation.app
+
+/// Another model: one file, that `ears.large` reads.
+pub struct Model {
+    pub id: str
+    pub name: str
+    pub maker: str
+    pub licence: str
+    /// One version of the file, which never changes.
+    pub from: str
+    pub file: str
+    pub size: u64
+    pub sum: str
+    /// The languages it writes.
+    pub knows: Vec<str>
+    /// It must be told which one, or it writes another.
+    pub told: bool
+    /// Words wrong in 100, on the same voices for every model: French, Spanish, English. 0: not measured.
+    pub wrong: Vec<f64>
+    /// The memory it holds while it serves, in megabytes, and how long it takes to write 11.8 s of voice. 0: not measured.
+    pub holds: u64
+    pub takes_ms: u64
+    pub about: Vec<str>
+    /// For one that another app fetched, or that was kept from it: where it is, which is also its `id`, and that app.
+    pub path: str = ""
+    pub app: str = ""
+}
+
+pub fn models() -> Vec<Model> {
+    let out: Vec<Model> = []
+    for l in MODELS.split("\n") {
+        let c: Vec<str> = []
+        for x in l.split(" | ") { c.push(x.trim().clone()) }
+        if c.len() != 15 { continue }
+        let wrong: Vec<f64> = []
+        for n in c[10].split(" ") { wrong.push(std.num.parse_f64(n) catch { _ => 0.0 }) }
+        out.push(Model {
+            id: c[0].clone(), name: c[1].clone(), maker: c[2].clone(), licence: c[3].clone(), from: c[4].clone(), file: c[5].clone(), size: count_of(c[6]), sum: c[7].clone()
+            knows: codes(c[8]), told: c[9] == "must", wrong, holds: count_of(c[11]), takes_ms: count_of(c[12]), about: [c[13].clone(), c[14].clone()]
+        })
+    }
+    out
+}
+fn count_of(s: str) -> u64 { std.num.parse_u64(s) catch { _ => 0 } }
+/// Those of TinyASR, on the same voices, with the pack that is fetched for each.
+const TINY_WRONG: [f64; 3] = [8.4, 4.4, 6.4]
+
+fn codes(all: str) -> Vec<str> { let out: Vec<str> = []; for c in all.split(" ") { out.push(c.clone()) }; out }
+/// `.None` for TinyASR, or for a name that nobody knows. One that is not of our list goes by the path of its file.
+pub fn model_of(id: str) -> Option<Model> { if id.contains("/") { return known_file(id) }; for m in models() { if m.id == id { return .Some(m.clone()) } }; .None }
+pub fn Model.at(m: Model, dir: str) -> str { if m.path.len() > 0 { m.path.clone() } else { "$dir/${m.file}" } }
+pub fn Model.hears(m: Model, code: str) -> bool { m.knows.any({ k => k == code }) }
+/// Its file is only there under its own name once it is whole.
+pub fn Model.here(m: Model, dir: str) -> bool needs { std.sys.Fs } { let size = weight_of(m.at(dir)); if m.size > 0 { size == m.size } else { size >= LEAST } }
+pub fn Model.weight(m: Model) -> u64 { (m.size + 500000) / 1000000 }
+/// How many words in 100 are wrong in this language, where that was measured.
+fn wrong_in(wrong: [f64], code: str) -> Option<f64> {
+    let i: u64 = match code { "fr" => 0, "es" => 1, "en" => 2, _ => return .None }
+    if i < wrong.len() && wrong[i] > 0.0 { .Some(wrong[i]) } else { .None }
+}
+
+fn pack_of_model(m: Model) -> Pack { Pack { name: m.file.clone(), size: m.size, sum: m.sum.clone(), from: m.from.clone(), zipped: false } }
+/// The model, and what is not here yet of the two files that every model needs.
+pub fn fetch_model(id: str) -> Option<Fetch> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let m = model_of(id)?
+    let files = missing("", there())
+    if !m.here(models_folder()) { files.push(pack_of_model(m)) }
+    fetch_files(files)
+}
+pub fn drop_model(id: str) needs { std.sys.Env, std.sys.Fs } {
+    let m = model_of(id) ?? return
+    // What another app keeps is its own.
+    if m.path.len() > 0 && m.path != "${models_folder()}/${m.file}" { return }
+    for f in [m.file.clone(), "${m.file}.part"] { std.sys.Fs.remove("${models_folder()}/$f") catch { _ => {} } }
+}
+
+test "a model is known by its name, and says which languages it writes" {
+    assert model_of("") is .None && model_of("nothing") is .None
+    assert models().len() >= 5
+    for m in models() {
+        assert m.sum.len() == 64 && m.size > 1000000 && m.from.starts_with("https://huggingface.co/") && m.from.ends_with("/") && !m.from.contains("/main/")
+        assert m.about[0].len() > 0 && m.wrong.len() == 3 && m.hears("en")
+    }
+    assert (model_of("parakeet-v3") ?? return).hears("fr") && !(model_of("parakeet-v2") ?? return).hears("fr")
+}

@@ -1,0 +1,100 @@
+/// What the app keeps on this computer: choices, dictations, models. All in its own folder, as plain files.
+namespace dictation.app
+
+pub const NAME: str = "Bloodtype"
+
+pub fn own_folder() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.sys.Env.var("BLOODTYPE_HOME") is .Some(dir) { return dir.clone() }
+    match std.os.target() {
+        .MacOs => "$home/Library/Application Support/$NAME"
+        .Windows => "${(std.sys.Env.var("LOCALAPPDATA") ?? "").replace("\\", "/")}/$NAME"
+        _ => { let dir = std.sys.Env.var("XDG_DATA_HOME") ?? ""; if dir.len() > 0 { "$dir/bloodtype" } else { "$home/.local/share/bloodtype" } }
+    }
+}
+
+/// What the person chose.
+@derive(std.Json, Eq)
+pub struct Choices {
+    /// The one or two keys to hold, by their number on a USB keyboard. None: the first launch is not over.
+    pub keys: Vec<u8> = []
+    /// The language spoken last, by its code.
+    pub speaks: str = ""
+    /// The model that hears, by its name; empty for TinyASR.
+    pub model: str = ""
+    pub microphone: str = ""
+    /// How long dictations are kept: days, 0 never, -1 always.
+    pub kept: i64 = 30
+    /// Words are shown while they are said.
+    pub live: bool = true
+    /// Those of the keys, the buttons and the opening.
+    pub sounds: bool = true
+    /// What the computer plays is lowered while somebody speaks.
+    pub hush: bool = true
+    /// The keyboard that is drawn: a language and a system, empty for those of this computer.
+    pub letters: str = ""
+    pub board: str = ""
+    /// What is heard wrong, and what to write instead.
+    pub mends: Vec<Mend> = []
+    pub manner: Manner = Manner {}
+    /// Apps that have their own manner.
+    pub places: Vec<Place> = []
+    /// Everything is written exactly as it was heard.
+    pub as_heard: bool = false
+    /// One press starts and the next one ends; the keys are never held.
+    pub one_press: bool = false
+    /// Languages that were offered, and are not spoken.
+    pub never: Vec<str> = []
+}
+@derive(std.Json, Eq)
+pub struct Mend { pub heard: str = "", pub written: str = "" }
+
+fn keep(name: str, text: str) needs { std.sys.Env, std.sys.Fs } {
+    let dir = own_folder()
+    std.sys.Fs.make_dir_all(dir) catch { _ => return }
+    std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str(text)) catch { _ => {} }
+}
+fn kept(name: str) -> str needs { std.sys.Env, std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read("${own_folder()}/$name") catch { _ => return "" }) }
+
+pub fn choices() -> Choices needs { std.sys.Env, std.sys.Fs } { std.json.decode<Choices>(kept("choices.json")) catch { _ => Choices {} } }
+pub fn Choices.save(c: Choices) needs { std.sys.Env, std.sys.Fs } { keep("choices.json", std.json.encode(c)) }
+
+/// Writes what the person asked for instead of what is heard: whole words, whatever their capitals.
+pub fn mended(text: str, mends: [Mend]) -> str {
+    let out = text.clone()
+    for m in mends {
+        let (from, to) = (std.text.lower(m.heard.trim()), m.written.trim().clone())
+        if from.len() == 0 || to.len() == 0 { continue }
+        let small = std.text.lower(out)
+        // Some letters change their length with their case; then only the same letters are found.
+        let (where_, what) = if small.len() == out.len() { (small, from.clone()) } else { (out.clone(), m.heard.trim().clone()) }
+        let next = ""
+        let at: u64 = 0
+        while at < out.len() {
+            let i = where_.find_from(what, at) catch { _ => break }
+            let end = i + what.len()
+            let whole = (i == 0 || !part_of_word(where_, before(where_, i))) && (end == where_.len() || !part_of_word(where_, end))
+            next.push(out[at..i])
+            next.push(if whole { to } else { out[i..end] })
+            at = end
+        }
+        next.push(out[at..])
+        out = next
+    }
+    out
+}
+fn before(s: str, at: u64) -> u64 { let i = at - 1; while i > 0 && !s.is_char_boundary(i) { i -= 1 }; i }
+fn part_of_word(s: str, at: u64) -> bool {
+    let c: u32 = std.text.decode_char(s, at).c
+    c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0xc0 && c != 0xd7 && c != 0xf7 && !(c >= 0x2000 && c < 0x2c00) && !(c >= 0x3000 && c < 0x3040)
+}
+
+test "choices written by an older version stay" {
+    let c = std.json.decode<Choices>("{\"keys\":[228],\"clicks\":false,\"speaks\":\"fr\"}") catch { _ => Choices {} }
+    assert c.keys == [228u8] && c.sounds
+}
+
+test "a name heard wrong is mended, whole words only" {
+    let m = [Mend { heard: "bludtaip", written: "Bloodtype" }, Mend { heard: "été", written: "hiver" }, Mend { heard: "", written: "x" }]
+    assert mended("Bludtaip, bludtaip et bludtaipos. L'Été !", m) == "Bloodtype, Bloodtype et bludtaipos. L'hiver !"
+}

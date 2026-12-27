@@ -1,0 +1,9 @@
+/// `ears`: the engine that writes down a voice, from pipe-ears 0.1.0 at 7a39808, with `Gguf.whole` added. GPL-3.0-or-later (`LICENSE`),
+/// so an app that contains it is under the GPL as a whole.
+Package {
+    name: "ears"
+    caps: [.Fs, .Clock, .Scheduler]
+    test_caps: [.Fs, .Clock, .Scheduler, .Stdio]
+    // The graphics card of a Mac, in `card.blood`; nothing of it is in a program that provides `Cards.No`.
+    ffi: Ffi { symbols: ["MTLCreateSystemDefaultDevice", "objc_getClass", "sel_registerName", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_msgSend", "memcpy", "open", "close", "mmap", "munmap"] }
+}

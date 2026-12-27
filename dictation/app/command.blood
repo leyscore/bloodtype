@@ -1,0 +1,174 @@
+/// `bloodtype transcribe`: the words of a file, without a window. The same engine and the same packs as the app.
+namespace dictation.app
+
+const HELP: str = "bloodtype                              opens the app; --quiet leaves its window closed
+bloodtype history [--json] [WORDS]     the dictations that hold these words
+bloodtype transcribe FILE... [options]
+
+Writes the words of each file. Nothing leaves this computer.
+WAV files are read directly. MP3, M4A, FLAC, OGG and videos need ffmpeg (a Mac does without for most of them).
+
+  --language CODE  fr, en, es... Without it, the language is recognised.
+  --download       fetch the language's pack when it is not here yet
+  --model NAME     the model that hears, tinyasr or one of --models; without it, the one of the app
+  --as-heard       no correction: neither your words nor hesitations
+  --json           one line of JSON for each file, with the language and the times
+  --languages      the languages, and those that are here
+  --models         the models, their weight, and those that are here"
+
+@derive(std.Json)
+struct Written { file: str, language: str, text: str, audio_ms: u64, load_ms: u64, language_ms: u64, words_ms: u64 }
+
+struct Wish { files: Vec<str> = [], language: str = "", download: bool = false, as_heard: bool = false, json: bool = false, list: bool = false, model: Option<str> = .None, models: bool = false }
+
+fn wish(args: [str]) -> Option<Wish> {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--language" => { i += 1; if i >= args.len() { return .None }; w.language = args[i].clone() }
+            "--model" => { i += 1; if i >= args.len() { return .None }; w.model = .Some(args[i].clone()) }
+            "--models" => w.models = true
+            "--download" => w.download = true
+            "--as-heard" => w.as_heard = true
+            "--json" => w.json = true
+            "--languages" => w.list = true
+            "--" => { for a in args[i + 1..] { w.files.push(a.clone()) }; break }
+            _ => { if args[i].starts_with("--") { return .None }; w.files.push(args[i].clone()) }
+        }
+        i += 1
+    }
+    if w.files.len() == 0 && !w.list && !w.models { .None } else { .Some(w) }
+}
+
+/// In the time of this computer.
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn when(at: i64) -> str needs { dictation.reach.Native } {
+    let t = at + dictation.reach.zone()
+    if t < 0 { return "" }
+    "${std.time.format_date(std.time.civil_from_days(t / 86400))} ${two(t / 3600 % 24)}:${two(t / 60 % 60)}"
+}
+
+/// `bloodtype history [WORDS]`: the dictations that hold these words, whatever their capitals, the newest first.
+pub fn history(args: [str]) -> u8 needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let json = args.len() > 0 && args[0] == "--json"
+    let words = ""
+    let from: u64 = if json { 1 } else { 0 }
+    for a in args[from..] { if words.len() > 0 { words.push(" ") }; words.push(std.text.lower(a)) }
+    let out = ""
+    for s in found(words) { out.push(if json { std.json.encode(s) } else { "${when(s.at)}\t${s.app}\t${s.text}" }); out.push("\n") }
+    if out.len() == 0 { return 1 }
+    std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { _ => {} }
+    0
+}
+
+/// 0: all was written; 1: a file could not be; 2: the command is not understood.
+pub fn transcribe(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
+    let .Some(w) = wish(args) else { std.sys.Stdio.eprintln(HELP); return 2 }
+    if w.list {
+        let here = heard_here(there())
+        for t in tongues() { say("${t.code}\t${t.title(.English)}${if here.contains(t.code) { "\there" } else { "" }}") }
+        return 0
+    }
+    if w.models {
+        say("tinyasr\t30 to 40 MB a language\there")
+        for m in models() { say("${m.id}\t${m.weight()} MB${if m.here(models_folder()) { "\there" } else { "" }}") }
+        for m in others() { say("${m.path}\t${m.weight()} MB\t${if m.app.len() > 0 { "fetched by ${m.app}" } else { "here" }}") }
+        return 0
+    }
+    if w.model is .Some(n) { if n != "tinyasr" && model_of(n) is .None { std.sys.Stdio.eprintln("bloodtype: no model is called \"$n\"; see --models"); return 2 } }
+    if w.language.len() > 0 && tongue_of(w.language) is .None && !models().any({ m => m.hears(w.language) }) { std.sys.Stdio.eprintln("bloodtype: no language is called \"${w.language}\"; see --languages"); return 2 }
+    let c = choices()
+    if w.as_heard { c.as_heard = true }
+    let bad: u8 = 0
+    for f in w.files {
+        match written(f, w, c) {
+            .Ok(x) => if w.json { say(std.json.encode(x)) } else if w.files.len() > 1 { say("$f\n${x.text}\n") } else { say(x.text) }
+            .Err(why) => { std.sys.Stdio.eprintln("bloodtype: $f: $why"); bad = 1 }
+        }
+    }
+    bad
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch { _ => {} } }
+
+fn since(t: u64) -> u64 { (std.perf.now_ns() - t) / 1000000 }
+
+/// The model called `id`; when its file is not ours but another app has the same model, that one.
+fn by_name(id: str, dir: str) -> Option<Model> needs { std.sys.Env, std.sys.Fs } {
+    let m = model_of(id)?
+    if !m.here(dir) { for o in others() { if o.name == m.name { return .Some(o.clone()) } } }
+    .Some(m)
+}
+
+fn written(path: str, w: Wish, c: Choices) -> std.Result<Written, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
+    let x = sound_of(path) catch {
+        Unheard.NoFile => return .Err("this file cannot be opened")
+        Unheard.NoReader => return .Err("this kind of file needs ffmpeg, which is not here; a WAV file needs nothing")
+        Unheard.Broken => return .Err("no sound could be read in this file")
+    }
+    let out = Written { file: path.clone(), language: w.language.clone(), text: "", audio_ms: x.len() * 1000 / RATE, load_ms: 0, language_ms: 0, words_ms: 0 }
+    let dir = models_folder()
+    if !brought("", w) { return .Err("the files every language needs are not here; add --download (6 MB)") }
+    let t = std.perf.now_ns()
+    if out.language.len() == 0 {
+        let guesser = open_guesser(dir) ?? return .Err("the files that recognise a language cannot be read")
+        out.language = match guesser.language(x[..std.num.min(x.len(), ENOUGH)]) { .Some(l) => l.0, .None => return .Err("nobody was heard speaking; --language says which language it is") }
+        out.language_ms = since(t)
+    }
+    // Another model than TinyASR, when it was chosen and writes this language.
+    let other = by_name(w.model ?? c.model, dir)
+    if other is .Some(m) {
+        if m.hears(out.language) && !m.here(dir) && w.model is .Some(_) && !(w.download && followed(fetch_model(m.id))) { return .Err("the model \"${m.id}\" is not here; add --download (${m.weight()} MB)") }
+        if m.hears(out.language) && m.here(dir) {
+            t = std.perf.now_ns()
+            let l = try { ears.large.open(m.at(dir), ears.voice.read(kept_at(dir, VAD))?)? } catch { _ => return .Err("the model \"${m.id}\" cannot be read") }
+            out.load_ms = since(t)
+            t = std.perf.now_ns()
+            if m.told { l.language = out.language.clone() }
+            let heard = l.words(x)
+            out.words_ms = since(t)
+            out.text = c.manner_in("").write(heard, out.language, c.mends)
+            return .Ok(out)
+        }
+    }
+    if tongue_of(out.language) is .None { return .Err("the language spoken, \"${out.language}\", has no pack") }
+    if !brought(out.language, w) { return .Err("the pack of \"${out.language}\" is not here; add --download (${weight(out.language)} MB)") }
+    let m = try { ears.voice.models(kept_at(dir, pack_for(out.language, there()) ?? ""), ears.voice.read(kept_at(dir, VAD))?)? } catch { _ => return .Err("the pack of \"${out.language}\" cannot be read") }
+    let l = ears.voice.language_of(m, out.language) ?? return .Err("this pack does not know \"${out.language}\"")
+    out.load_ms = since(t) - out.language_ms
+    t = std.perf.now_ns()
+    // English gains from four readings kept at a time; the others are as good with one.
+    let heard = ears.whole.words(m, x, l, if out.language == "en" { 4 } else { 1 })
+    out.words_ms = since(t)
+    out.text = c.manner_in("").write(heard, out.language, c.mends)
+    .Ok(out)
+}
+
+/// The language's files are here, fetched if that was asked.
+fn brought(code: str, w: Wish) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads } {
+    if missing(code, there()).len() == 0 { return true }
+    if !w.download { return false }
+    followed(fetch(code))
+}
+/// Says how far it is, until it ends.
+fn followed(move f: Option<Fetch>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(f) = move f else { return false }
+    let good = false
+    let told: u64 = 0
+    loop {
+        match move (f.news.recv() catch { _ => break }) {
+            .Going(p) => { let n = (p * 10.0).to_u64(); if n > told { told = n; std.sys.Stdio.eprintln("${n * 10} %") } }
+            .Done => { good = true; break }
+            _ => break
+        }
+    }
+    f.end()
+    good
+}
+
+test "a command is understood, or not at all" {
+    assert wish([]) is .None && wish(["--what", "a.wav"]) is .None && wish(["a.wav", "--language"]) is .None
+    let w = wish(["a.wav", "--language", "fr", "--json", "--", "--b.wav"]) ?? Wish {}
+    assert w.files == ["a.wav", "--b.wav"] && w.language == "fr" && w.json && !w.download
+}

@@ -1,0 +1,2 @@
+/// `dictation.art`: the pictures Bloodtype draws by itself, on the processor: the liquid and the keyboard. No window.
+Package { name: "dictation.art", caps: [.Scheduler], test_caps: [.Scheduler, .Fs, .Stdio, .Clock] }

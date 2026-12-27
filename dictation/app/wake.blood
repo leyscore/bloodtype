@@ -1,0 +1,11 @@
+/// Wakes the window once, so that its clock begins to beat: nothing happens in it until something does.
+namespace dictation.app
+
+/// No key gives this number.
+const WAKE: u32 = 7611
+
+pub shareable extern service PostEvent {
+    /// Kind 11 is a global key.
+    priv fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+fn wake(host: u64) needs { PostEvent } { let _ = PostEvent.post(host, 11, 0, WAKE.to_i64(), 0) }

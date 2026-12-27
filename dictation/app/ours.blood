@@ -1,0 +1,9 @@
+/// The language of the app itself: French, or English for everyone else.
+namespace dictation.app
+
+@derive(Copy, Eq, Show)
+pub enum Ours { French, English }
+
+pub fn ours_of(tongue: str) -> Ours { if std.text.lower(tongue).starts_with("fr") { .French } else { .English } }
+/// The words, in that language.
+pub fn Ours.say(o: Ours, french: str, english: str) -> str { if o == .French { french.clone() } else { english.clone() } }

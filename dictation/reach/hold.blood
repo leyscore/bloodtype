@@ -1,0 +1,62 @@
+/// When to listen: hold the key and let go, or press it shortly to speak with free hands and press again to end.
+namespace dictation.reach
+
+/// A press shorter than this keeps listening once the key is up.
+pub const SHORT_MS: u64 = 300
+
+@derive(Copy, Eq, Show)
+pub enum Listen { No, Held, Free }
+
+/// What to do. `Drop`: forget what was heard.
+@derive(Copy, Eq, Show)
+pub enum Deed { None, Start, Finish, Drop }
+
+@derive(Copy)
+pub struct Hold { pub state: Listen = .No, pub one_press: bool = false, since: u64 = 0, ending: bool = false }
+
+pub fn Hold.heard(mut h: Hold, what: Happened, at: u64) -> Deed {
+    match what {
+        .Down => {
+            if h.state == .Free { h.ending = true; return .None }
+            if h.state == .No { h.state = .Held; h.since = at; return .Start }
+            .None
+        }
+        .Up => {
+            // The second press ends when it is let go: the key is no longer down when the words are written.
+            if h.ending { h.ending = false; h.state = .No; return .Finish }
+            if h.state != .Held { return .None }
+            if h.one_press || at < h.since + SHORT_MS { h.state = .Free; return .None }
+            h.state = .No
+            .Finish
+        }
+        // Ctrl then C is a shortcut, not a voice.
+        .OtherKey => { if h.state == .Held { h.state = .No; return .Drop }; h.ending = false; .None }
+        .Escape => { h.ending = false; if h.state == .No { return .None }; h.state = .No; .Drop }
+        _ => .None
+    }
+}
+
+fn after(steps: Vec<(Happened, u64)>) -> Vec<Deed> {
+    let h = Hold {}
+    let out: Vec<Deed> = []
+    for (what, at) in steps { let d = h.heard(what, at); if d != .None { out.push(d) } }
+    out
+}
+
+test "held, then let go" { assert after([(.Down, 1000), (.Up, 2500)]) == [Deed.Start, Deed.Finish] }
+test "a short press keeps listening until the next one is let go" {
+    assert after([(.Down, 1000), (.Up, 1100)]) == [Deed.Start]
+    assert after([(.Down, 1000), (.Up, 1100), (.OtherKey, 2000), (.Down, 5000)]) == [Deed.Start]
+    assert after([(.Down, 1000), (.Up, 1100), (.Down, 5000), (.Up, 5050)]) == [Deed.Start, Deed.Finish]
+}
+test "with one press, however long, it goes on until the next" {
+    let h = Hold { one_press: true }
+    assert h.heard(.Down, 1000) == .Start && h.heard(.Up, 4000) == .None && h.state == .Free
+    assert h.heard(.Down, 9000) == .None && h.heard(.Up, 9100) == .Finish
+}
+test "a shortcut or Escape forgets it, and the key let go then says nothing" {
+    assert after([(.Down, 1000), (.OtherKey, 1200), (.Up, 2500)]) == [Deed.Start, Deed.Drop]
+    assert after([(.Down, 1000), (.Escape, 1900), (.Up, 2500)]) == [Deed.Start, Deed.Drop]
+    assert after([(.Down, 1000), (.Up, 1100), (.Escape, 1900)]) == [Deed.Start, Deed.Drop]
+    assert after([(.Escape, 1900), (.Up, 2500)]) == []
+}

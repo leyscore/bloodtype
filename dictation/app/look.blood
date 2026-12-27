@@ -1,0 +1,185 @@
+/// The colours, the letters and the small controls of the window: black and red.
+namespace dictation.app
+
+const WALL: u32 = 0x0f0d0e
+const SIDE: u32 = 0x171314
+/// The corner of the three buttons of a Mac, and its edge.
+const NOTCH_INK: u32 = 0x070506
+const NOTCH_EDGE: u32 = 0x3a2a2c
+const LOW: u32 = 0x1e1a1b
+const LOW_OVER: u32 = 0x2c2526
+const CHOSEN: u32 = 0x2a2223
+const EDGE: u32 = 0x3a3334
+const RULE: u32 = 0x231f20
+const INK: u32 = 0xf4efef
+const MUTE: u32 = 0xa59b9c
+const RED: u32 = 0xb30f14
+const RED_OVER: u32 = 0xc4151a
+const DEEP_RED: u32 = 0x740509
+const GLOW: u32 = 0xff454a
+const WHITE: u32 = 0xffffff
+
+const PLAIN: u8 = 0
+const STRONG: u8 = 1
+const TITLE: u8 = 2
+const OWN_FACE: u8 = 240
+
+fn tint(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+fn none() -> ui.Color { ui.Color.from_rgb(0, 0.0) }
+fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+fn font(size_pt: f32, face: u8) -> ui.Font { ui.Font { size_pt, face: OWN_FACE + face, explicit_face: true, line_height: std.f32.round(size_pt * 1.4) } }
+fn words(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId { v.style(ui.Style { font: font(size, face), color: .Some(tint(color)) }) }
+/// In the middle of its box, on as many lines as it takes.
+fn middle(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId { v.style(ui.Style { font: ui.Font { line_height: std.f32.round(size * (if size > 24.0 { 1.3f32 } else { 1.45f32 })), ..font(size, face) }, color: .Some(tint(color)), text_align: .Some(.Center) }) }
+
+/// A window takes a font from a file, so ours are written once to our own folder.
+fn load_fonts(mut sh: ui.Window) needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let dir = "${own_folder()}/fonts"
+    std.sys.Fs.make_dir_all(dir) catch { _ => return }
+    for f in [(PLAIN, "onest", ONEST), (STRONG, "onest-medium", ONEST_MEDIUM), (TITLE, "onest-semibold", ONEST_SEMIBOLD)] {
+        let file = "$dir/${f.1}.ttf"
+        let bytes = std.enc.base64_decode_vec(f.2, .Standard) catch { _ => return }
+        let old = std.sys.Fs.read(file) catch { _ => [] }
+        if old != bytes { std.sys.Fs.write_atomic(file, bytes) catch { _ => {} } }
+        let _ = sh.font(OWN_FACE + f.0, file, 0)
+    }
+}
+
+/// A button is a key: thick, and it goes down under the finger. Two of it are there, up and down, and one is seen.
+fn thick(mut v: ui.View<Msg>, key: str, label: str, high: f32, size: f32, face: u8, side_: f32, top: u32, over: u32, under: u32, ink: u32, move msg: Msg) {
+    let deep: f32 = 4.0
+    let u = v.style(ui.Style { bg: .Some(tint(under)), radius: high * 0.29 })
+    let a = v.style(ui.Style { bg: .Some(tint(top)), hover_bg: .Some(tint(over)), inherit_hover: true, pressed_opacity: .Some(0.0), radius: high * 0.29 })
+    let b = v.style(ui.Style { opacity: 0.0, pressed_opacity: .Some(1.0), inherit_hover: true })
+    let c = v.style(ui.Style { bg: .Some(tint(top)), radius: high * 0.29 })
+    let t = words(mut v, size, face, ink)
+    v.stack(key, ui.Box { style: u, w: .Hug, h: fixed(high) }) { mut v =>
+        v.row("up", ui.Box { style: a, w: .Hug, h: fixed(high - deep), align: .Center, pad: ui.Insets.xy(side_, 0.0) }) { mut v => v.text("t", label, t) }
+        v.col("down", ui.Box { style: b, w: .Hug, h: fixed(high), pad: ui.Insets { top: deep - 1.0 } }) { mut v =>
+            v.row("top", ui.Box { style: c, w: .Hug, h: fixed(high - deep), align: .Center, pad: ui.Insets.xy(side_, 0.0) }) { mut v => v.text("t", label, t) }
+        }
+    }
+    v.describe(0, label)
+    v.on_click(move msg)
+}
+/// The button one is led to. `lit`: on the red.
+fn go(mut v: ui.View<Msg>, key: str, label: str, lit: bool, move msg: Msg) {
+    thick(mut v, key, label, 48.0, 16.0, TITLE, 24.0, if lit { WHITE } else { RED }, if lit { 0xfff4f4 } else { RED_OVER }, if lit { 0xd9cfcf } else { DEEP_RED }, if lit { 0x170b0c } else { WHITE }, move msg)
+}
+/// One that only says what else can be done.
+fn quiet(mut v: ui.View<Msg>, key: str, label: str, lit: bool, move msg: Msg) {
+    let s = v.style(ui.Style { bg: .Some(none()), hover_bg: .Some(ui.Color.from_rgb(WHITE, if lit { 0.10 } else { 0.05 })), pressed_bg: .Some(ui.Color.from_rgb(WHITE, if lit { 0.20 } else { 0.11 })), radius: 12.0 })
+    let t = words(mut v, 15.0, STRONG, if lit { WHITE } else { INK })
+    v.row(key, ui.Box { style: s, w: .Hug, h: fixed(44.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => v.text("t", label, t) }
+    v.on_click(move msg)
+}
+fn soft_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) { thick(mut v, key, label, 43.0, 15.0, STRONG, 16.0, 0x272122, LOW_OVER, 0x120f10, INK, move msg) }
+/// A small one, that lights up under the pointer. `done`: it says so for a moment, with a tick that jumps in.
+fn tool(mut v: ui.View<Msg>, key: str, icon: Icon, label: str, done: bool, move msg: Msg) {
+    let s = v.style(ui.Style { bg: .Some(none()), hover_bg: .Some(tint(LOW)), pressed_bg: .Some(tint(EDGE)), radius: 12.0 })
+    let was = v.spring("$key-done", if done { 1.0 } else { 0.0 }, JUMP)
+    let calm = v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true })
+    let lit = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), pressed_opacity: .Some(1.0), inherit_hover: true })
+    let jumps = v.style(ui.Style { scale: 0.3 + 0.7 * was })
+    v.row(key, ui.Box { style: s, w: fixed(40.0), h: fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+        if done { v.col("tick", ui.Box { style: jumps, w: fixed(20.0), h: fixed(20.0) }) { mut v => draw_icon(mut v, "i", .Tick, 20.0, GLOW) } } else {
+            v.stack("both", ui.Box { w: fixed(20.0), h: fixed(20.0) }) { mut v =>
+                v.col("calm", ui.Box { style: calm, w: .Fill, h: .Fill }) { mut v => draw_icon(mut v, "i", icon, 20.0, MUTE) }
+                v.col("lit", ui.Box { style: lit, w: .Fill, h: .Fill }) { mut v => draw_icon(mut v, "i", icon, 20.0, if icon == .Bin { GLOW } else { INK }) }
+            }
+        }
+    }
+    v.describe(0, label)
+    v.on_click(move msg)
+}
+/// Goes a little too far and comes back.
+const JUMP: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.34, bounce: 0.42 }, exit: ui.motion.Spring { duration: 0.2, bounce: 0.0 } }
+/// What a liquid does behind what pulls it.
+const DRAG: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.42, bounce: 0.12 }, exit: ui.motion.Spring { duration: 0.42, bounce: 0.12 } }
+const PULL: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.24, bounce: 0.10 }, exit: ui.motion.Spring { duration: 0.24, bounce: 0.10 } }
+
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] { let (x, y) = (((a >> shift) & 255).to_f32(), ((b >> shift) & 255).to_f32()); out = out | (std.f32.clamp(x + (y - x) * t, 0.0, 255.0).to_u32() << shift) }
+    out
+}
+fn field(mut v: ui.View<Msg>, key: str, hint: str, value: str, wide: ui.Sizing, send: |move str| -> Msg) {
+    let s = v.style(ui.Style { bg: .Some(tint(LOW)), border: .Some(tint(LOW)), border_w: 0.0, color: .Some(tint(INK)), caret_ink: .Some(tint(GLOW)), font: font(15.0, PLAIN), radius: 13.0, pad: ui.Insets.xy(16.0, 0.0) })
+    v.field(key, hint, value, ui.FieldSpec { w: wide, h: fixed(44.0), style: s }, send)
+}
+/// Its knob stretches on the way, like a drop, and the red comes with it.
+fn switch(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
+    let t = v.spring("$key-at", if on { 1.0 } else { 0.0 }, PULL)
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    let wide = 24.0 + 13.0 * std.f32.sin(u * 3.1415927)
+    let s = v.style(ui.Style { bg: .Some(tint(blend(EDGE, RED, u))), hover_bg: .Some(tint(blend(0x4a4142, RED_OVER, u))), radius: 10.0 })
+    let under = v.style(ui.Style { bg: .Some(tint(0xd9d2d2)), radius: 7.0 })
+    let over = v.style(ui.Style { bg: .Some(tint(WHITE)), radius: 7.0 })
+    v.row(key, ui.Box { style: s, w: fixed(52.0), h: fixed(30.0), align: .Center, pad: ui.Insets { left: std.f32.clamp(3.0 + t * (46.0 - wide), 1.0, 51.0 - wide) } }) { mut v =>
+        v.col("knob", ui.Box { style: under, w: fixed(wide), h: fixed(24.0) }) { mut v => v.rect("top", ui.Box { style: over, w: .Fill, h: fixed(21.0) }) }
+    }
+    v.describe_switch(on)
+    v.on_click(move msg)
+}
+fn rule(mut v: ui.View<Msg>, key: str) { let s = v.style(ui.Style { bg: .Some(tint(RULE)) }); v.rect(key, ui.Box { style: s, w: .Fill, h: fixed(1.0) }) }
+/// A key, as it is written in a line.
+fn keycap(mut v: ui.View<Msg>, key: str, label: str, size: f32, back: u32, under: u32, color: u32) {
+    let u = v.style(ui.Style { bg: .Some(tint(under)), radius: size * 0.55 })
+    let o = v.style(ui.Style { bg: .Some(tint(back)), radius: size * 0.55 })
+    let t = words(mut v, size, TITLE, color)
+    let h = std.f32.round(size * 1.95)
+    v.col(key, ui.Box { style: u, w: .Hug, h: fixed(h) }) { mut v =>
+        v.row("top", ui.Box { style: o, w: .Hug, h: fixed(h - std.f32.round(size * 0.2)), align: .Center, justify: .Center, min_w: h, pad: ui.Insets.xy(size * 0.62, 0.0) }) { mut v => v.text("t", label, t) }
+    }
+}
+
+@derive(Copy, Eq)
+enum Icon { List, Letters, Globe, Tune, Copy, Tick, Bin, To, Sound, Mute, Down, Voice }
+
+/// Lines on a grid of 20, one after the other; three numbers after `o` are a circle.
+fn lines_of(i: Icon) -> str {
+    match i {
+        .List => "3.5,5 16.5,5|3.5,10 16.5,10|3.5,15 10.5,15"
+        .Letters => "3,14.5 7,5 11,14.5|4.4,11.4 9.6,11.4|13,14.5 14.6,10.5 17,5"
+        .Globe => "o10,10,7|3,10 17,10|10,3 12.4,6.2 13.2,10 12.4,13.8 10,17 7.6,13.8 6.8,10 7.6,6.2 10,3"
+        .Tune => "3,6.5 10,6.5|15,6.5 17,6.5|3,13.5 5,13.5|10,13.5 17,13.5|o12.5,6.5,2.2|o7.5,13.5,2.2"
+        .Copy => "9,7 15,7 16.5,8.5 16.5,15 15,16.5 9,16.5 7,15 7,8.5 9,7|13,4.2 11.4,3.5 5.5,3.5 3.5,5.5 3.5,11.4 4.2,13"
+        .Tick => "4.5,10.5 8.1,14.1 15.5,6.1"
+        .Bin => "4,6 16,6|8,6 8,4 12,4 12,6|5.6,6 6.3,16 13.7,16 14.4,6"
+        .To => "4,10 16,10|12,6 16,10 12,14"
+        .Sound => "3,7.6 3,12.4 6,12.4 10.4,16 10.4,4 6,7.6 3,7.6|13.2,7.4 14.3,9 14.3,11 13.2,12.6|15.7,5 17.3,7.8 17.3,12.2 15.7,15"
+        .Mute => "3,7.6 3,12.4 6,12.4 10.4,16 10.4,4 6,7.6 3,7.6|13.6,8 17.6,12|17.6,8 13.6,12"
+        .Down => "5,7.5 10,12.5 15,7.5"
+        .Voice => "8,4 10,3 12,4 12.5,6 12.5,9.5 11.6,11.4 10,12 8.4,11.4 7.5,9.5 7.5,6 8,4|4.5,9.5 5.4,12.6 7.6,14.6 10,15 12.4,14.6 14.6,12.6 15.5,9.5|10,15 10,17.5"
+    }
+}
+fn draw_icon(mut v: ui.View<Msg>, key: str, icon: Icon, side: f32, color: u32) {
+    let k = side / 20.0
+    let st = ui.canvas.StrokeStyle { width: 1.8 * k, ink: tint(color), caps: 3 }
+    let path = lines_of(icon)
+    v.canvas_static(key, ui.Size { w: side, h: side }) { mut c =>
+        for part_ in path.split("|") {
+            let l = part_.clone()
+            if l.starts_with("o") {
+                let n: Vec<f32> = []
+                let rest = l[1..].clone()
+                for x in rest.split(",") { n.push(numeral(x) * k) }
+                if n.len() == 3 {
+                    for i in 0..20u64 {
+                        let (a, b) = (i.to_f32() * 0.3141593, (i + 1).to_f32() * 0.3141593)
+                        c.line(ui.canvas.Pt.new(n[0] + n[2] * std.f32.cos(a), n[1] + n[2] * std.f32.sin(a)), ui.canvas.Pt.new(n[0] + n[2] * std.f32.cos(b), n[1] + n[2] * std.f32.sin(b)), st)
+                    }
+                }
+                continue
+            }
+            let from: Option<ui.canvas.Pt> = .None
+            for p in l.split(" ") {
+                let i = p.find(",") catch { _ => continue }
+                let to = ui.canvas.Pt.new(numeral(p[..i]) * k, numeral(p[i + 1..]) * k)
+                if from is .Some(q) { c.line(q, to, st) }
+                from = .Some(to)
+            }
+        }
+    }
+}
+fn numeral(s: str) -> f32 { (std.num.parse_f64(s) catch { _ => 0.0 }).to_f32() }

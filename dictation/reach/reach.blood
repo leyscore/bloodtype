@@ -1,0 +1,131 @@
+/// The systems' side, in plain words.
+namespace dictation.reach
+
+pub shareable extern service Native {
+    priv fn start(bar: u32) -> i32 = "dictation_reach_start"
+    priv fn stop() = "dictation_reach_stop"
+    priv fn keys(a: u32, b: u32) = "dictation_reach_keys"
+    priv fn next(ms: u32, mut at: u64) -> u32 = "dictation_reach_next"
+    priv fn icon_side() -> u32 = "dictation_reach_icon_side"
+    priv fn icon(rgba: [u8], side: u32) = "dictation_reach_icon"
+    priv fn menu(lines: [u8]) = "dictation_reach_menu"
+    priv fn front() -> u64 = "dictation_reach_front"
+    priv fn front_name(mut to: [u8]) -> u64 = "dictation_reach_front_name"
+    priv fn write(text: [u8], front: u64) -> i32 = "dictation_reach_write"
+    priv fn touched() -> u32 = "dictation_reach_touched"
+    priv fn give_back() = "dictation_reach_give_back"
+    priv fn scale() -> u32 = "dictation_reach_scale"
+    priv fn float(rgba: [u8], w: u32, h: u32, touch: u32, x: i32, up: i32) = "dictation_reach_float"
+    priv fn aim(fresh: u32) = "dictation_reach_aim"
+    priv fn aimed(mut x: i32, mut up: i32) -> u32 = "dictation_reach_aimed"
+    priv fn text(line: [u8], px: f32, weight: u32, mut to: [u8]) -> u64 = "dictation_reach_text"
+    priv fn font(file: [u8]) = "dictation_reach_font"
+    priv fn letter(key: u32) -> u32 = "dictation_reach_letter"
+    priv fn tongue(mut to: [u8]) -> u64 = "dictation_reach_tongue"
+    priv fn seen() -> u32 = "dictation_reach_seen"
+    priv fn zone() -> i32 = "dictation_reach_zone"
+    priv fn boot(set: u32) -> u32 = "dictation_reach_boot"
+    priv fn copy(text: [u8]) = "dictation_reach_copy"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Happened {
+    Nothing
+    /// The keys to hold are held, or no longer are.
+    Down, Up
+    /// Another key went down while they were held.
+    OtherKey
+    Escape
+    /// A line of the icon's menu, from 1.
+    Menu(u32)
+    /// A click on what floats, so far from its left.
+    Click(u32)
+    /// Any key, when all are listened to.
+    KeyDown(u8), KeyUp(u8)
+    /// The app was opened once more.
+    Called
+}
+
+/// Why it did not go.
+@derive(Copy, Eq, Show)
+pub enum Refused { Locked, Nowhere, Moved, NotAllowed, Failed, NotHere, Already }
+
+fn refused(code: i32) -> Option<Refused> {
+    match code { 0 => .None, 1 => .Some(.Locked), 2 => .Some(.Nowhere), 3 => .Some(.Moved), 4 => .Some(.NotAllowed), 6 => .Some(.NotHere), 7 => .Some(.Already), _ => .Some(.Failed) }
+}
+
+/// Listens to the keys and, with `bar`, shows the icon.
+pub fn begin(bar: bool) -> Option<Refused> needs { Native } { refused(Native.start(if bar { 1 } else { 0 })) }
+pub fn end() needs { Native } { Native.stop() }
+/// The keys to hold, by their number on a USB keyboard; none: every key is told.
+pub fn hold(keys: [u8]) needs { Native } { Native.keys(if keys.len() > 0 { keys[0].to_u32() } else { 0 }, if keys.len() > 1 { keys[1].to_u32() } else { 0 }) }
+
+/// What happens next, and when, in milliseconds. `Nothing` once `ms` went by.
+pub fn next(ms: u32) -> (Happened, u64) needs { Native } {
+    let at: u64 = 0
+    let got = Native.next(ms, mut at)
+    let more = got >> 8
+    let what: Happened = match got & 255 {
+        1 => .Down, 2 => .Up, 3 => .OtherKey, 4 => .Escape, 5 => .Menu(more), 6 => .Click(more), 7 => .KeyDown(more.to_u8()), 8 => .KeyUp(more.to_u8()), 9 => .Called, _ => .Nothing
+    }
+    (what, at)
+}
+
+/// How many pixels wide the icon is best.
+pub fn icon_side() -> u64 needs { Native } { Native.icon_side().to_u64() }
+/// The icon in the bar, a square of RGBA. A black one takes the colour of a Mac's bar.
+pub fn show_icon(rgba: [u8], side: u64) needs { Native } { Native.icon(rgba, side.to_u32()) }
+/// The first line names the app; one that begins with `-` cannot be chosen, an empty one is a rule.
+pub fn set_menu(lines: str) needs { Native } { let b = std.bytes.of_str(lines); Native.menu(b.view_of()) }
+
+/// What is in front, to know later whether it still is.
+pub fn front() -> u64 needs { Native } { Native.front() }
+pub fn front_name() -> str needs { Native } { let b = Vec.filled<u8>(256, 0); let n = Native.front_name(mut b); std.text.from_utf8_lossy(b[..n]) }
+/// Writes where the cursor is, as if typed, so the clipboard is left alone. `place`: only if that is still in front.
+pub fn write(text: str, place: u64) -> Option<Refused> needs { Native } { let t = std.bytes.of_str(text); refused(Native.write(t.view_of(), place)) }
+
+/// Whether the person typed since the last time this was asked.
+pub fn touched() -> bool needs { Native } { Native.touched() != 0 }
+
+/// What was freed goes back to the system, that keeps it for later otherwise.
+pub fn give_back() needs { Native } { Native.give_back() }
+
+/// Pixels for a point, on the screen in front.
+pub fn scale() -> f32 needs { Native } { Native.scale().to_f32() / 1000.0 }
+/// A picture over everything, at the bottom of the screen: RGBA, multiplied by its alpha. `at`: how many pixels from there,
+/// to the right and up.
+pub fn show_over(rgba: [u8], w: u64, h: u64, touch: bool, at: (i32, i32)) needs { Native } { Native.float(rgba, w.to_u32(), h.to_u32(), if touch { 1 } else { 0 }, at.0, at.1) }
+pub fn hide_over() needs { Native } { Native.float([], 0, 0, 0, 0, 0) }
+/// Looks for the cursor of the app in front; `aimed` tells later where it is, in pixels from the middle of the bottom of
+/// the screen, to the right and up. `fresh`: what was found before no longer counts.
+pub fn aim(fresh: bool) needs { Native } { Native.aim(if fresh { 1 } else { 0 }) }
+pub fn aimed() -> Option<(i32, i32)> needs { Native } {
+    let (x, up): (i32, i32) = (0, 0)
+    if Native.aimed(mut x, mut up) != 0 { .Some((x, up)) } else { .None }
+}
+
+/// A line of text, as one byte of cover a pixel; `up` rows are above the line it stands on.
+pub struct Line { pub w: u64 = 0, pub h: u64 = 0, pub up: u64 = 0, pub cover: Vec<u8> = [] }
+pub fn draw_line(text: str, px: f32, weight: u32) -> Line needs { Native } {
+    let b = std.bytes.of_str(text)
+    // Wide enough for any letter, each as wide as high.
+    let cap = ((b.len() + 2).to_f32() * px * 1.4 * (px * 1.6 + 4.0)).to_u64() + 4096
+    let cover = Vec.filled<u8>(cap, 0)
+    let got = Native.text(b.view_of(), px, weight, mut cover)
+    let (w, h) = (got >> 32, got & 65535)
+    Line { w, h, up: got >> 16 & 65535, cover: cover[..w * h].to_vec() }
+}
+/// The font for it.
+pub fn use_font(file: [u8]) needs { Native } { Native.font(file) }
+
+/// What a key writes on the keyboard that is plugged in.
+pub fn letter(key: u8) -> Option<u32> needs { Native } { let c = Native.letter(key.to_u32()); if c > 32 { .Some(c) } else { .None } }
+/// `fr-FR`.
+pub fn tongue() -> str needs { Native } { let b = Vec.filled<u8>(64, 0); let n = Native.tongue(mut b); std.text.from_utf8_lossy(b[..n]) }
+/// A window of this program can be seen, as far as the system tells.
+pub fn seen() -> bool needs { Native } { Native.seen() == 1 }
+/// Seconds to add to the clock of Greenwich.
+pub fn zone() -> i64 needs { Native } { Native.zone().to_i64() }
+pub fn opens_with_computer() -> bool needs { Native } { Native.boot(2) == 1 }
+pub fn open_with_computer(on: bool) needs { Native } { let _ = Native.boot(if on { 1 } else { 0 }) }
+pub fn copy(text: str) needs { Native } { let t = std.bytes.of_str(text); Native.copy(t.view_of()) }

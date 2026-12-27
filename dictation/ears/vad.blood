@@ -1,0 +1,140 @@
+//! Silero VAD (v5 and v6, 16 kHz): how likely it is that somebody speaks, every 512 samples. Each
+//! chunk is seen with the 64 samples before it: spectrum, four convolutions, one LSTM cell.
+namespace ears.vad
+
+pub const CHUNK: u64 = 512
+const CTX: u64 = 64
+const H: u64 = 128
+
+struct Conv {
+    /// out x (in * 3): channel by channel, three taps each.
+    w: ears.linear.Packed,
+    b: Vec<f32>,
+    stride: u64,
+}
+
+pub struct Vad {
+    /// 258 x 256: the real parts of 129 frequencies, then the imaginary ones.
+    basis: ears.linear.Packed,
+    convs: Vec<Conv>,
+    w_ih: ears.linear.Packed,
+    w_hh: ears.linear.Packed,
+    b: Vec<f32>,
+    out_w: Vec<f32>,
+    out_b: f32,
+}
+
+/// Where one sound is.
+pub struct State {
+    h: Vec<f32>,
+    c: Vec<f32>,
+    ctx: Vec<f32>,
+}
+
+pub fn State.new() -> State {
+    State { h: Vec.filled<f32>(H, 0.0), c: Vec.filled<f32>(H, 0.0), ctx: Vec.filled<f32>(CTX, 0.0) }
+}
+
+/// A weight of exactly n values.
+fn get(g: Map<str, Vec<f32>>, name: str, n: u64) -> Vec<f32> fails { ears.tensors.Wrong } {
+    let .Some(v) = g.get_view_str(name) else {
+        fail ears.tensors.Wrong { why: "silero_vad.onnx: weights not found (Silero VAD v5 or v6 expected)" }
+    }
+    if v.len() != n {
+        fail ears.tensors.Wrong { why: "silero_vad.onnx: a weight has an unexpected size (Silero VAD v5 or v6 expected)" }
+    }
+    v.to_owned()
+}
+
+pub fn Vad.from_onnx(file: [u8]) -> Vad fails { ears.tensors.Wrong } {
+    let g = ears.onnx.weights(file)?
+    // v6 names the 16 kHz half "16k/", v5 "If_0_then_branch__Inline_0__"
+    let half = if g.contains_str("16k/stft.forward_basis_buffer") { "16k/" } else { "If_0_then_branch__Inline_0__" }
+    let basis = ears.linear.Packed.from_rows(get(g, "${half}stft.forward_basis_buffer", 258 * 256)?, 258, 256)
+    let convs = Vec.new<Conv>()
+    let ins: [u64; 4] = [129, 128, 64, 64]
+    let outs: [u64; 4] = [128, 64, 64, 128]
+    let strides: [u64; 4] = [1, 2, 2, 1]
+    for i in 0u64..4 {
+        let w = get(g, "${half}encoder.$i.reparam_conv.weight", outs[i] * ins[i] * 3)?
+        convs.push(Conv { w: ears.linear.Packed.from_rows(w, outs[i], ins[i] * 3), b: get(g, "${half}encoder.$i.reparam_conv.bias", outs[i])?, stride: strides[i] })
+    }
+    let b = get(g, "${half}decoder.rnn.bias_ih", 4 * H)?
+    ears.num.add(mut b, get(g, "${half}decoder.rnn.bias_hh", 4 * H)?)
+    Vad {
+        basis,
+        convs,
+        w_ih: ears.linear.Packed.from_rows(get(g, "${half}decoder.rnn.weight_ih", 4 * H * H)?, 4 * H, H),
+        w_hh: ears.linear.Packed.from_rows(get(g, "${half}decoder.rnn.weight_hh", 4 * H * H)?, 4 * H, H),
+        b,
+        out_w: get(g, "${half}decoder.decoder.2.weight", H)?,
+        out_b: get(g, "${half}decoder.decoder.2.bias", 1)?[0],
+    }
+}
+
+/// How likely speech is in the next 512 samples.
+pub fn Vad.chunk(v: Vad, mut st: State, x: [f32]) -> f32 {
+    let n = CTX + CHUNK
+    let a = Vec.with_capacity<f32>(n + 64)
+    ears.num.append(mut a, st.ctx)
+    ears.num.append(mut a, x)
+    for i in 0..64 { a.push(a[n - 2 - i]) }
+    st.ctx = x[CHUNK - CTX..CHUNK].to_vec()
+    // the spectrum: 4 frames of 129 frequencies
+    let t: u64 = 4
+    let frames = Vec.with_capacity<f32>(t * 256)
+    for i in 0..t { ears.num.append(mut frames, a[i * 128..i * 128 + 256]) }
+    let spec = v.basis.times(frames, t, [])
+    let h = Vec.with_capacity<f32>(t * 129)
+    for i in 0..t {
+        for k in 0..129 {
+            let re = spec[i * 258 + k]
+            let im = spec[i * 258 + 129 + k]
+            h.push((re * re + im * im).sqrt())
+        }
+    }
+    let ch: u64 = 129
+    for c in v.convs {
+        let to = (t - 1) / c.stride + 1
+        let col = im2col(h, t, ch, to, c.stride)
+        h = c.w.times(col, to, c.b)
+        for i in 0..h.len() { if !(h[i] > 0.0) { h[i] = 0.0 } }
+        t = to
+        ch = c.w.n
+    }
+    // one frame of 128 values is left for the LSTM (gates i, f, g, o)
+    let g = v.w_ih.times(h, 1, v.b)
+    ears.num.add(mut g, v.w_hh.times(st.h, 1, []))
+    lstm(mut g, mut st.h, mut st.c)
+    let z: f32 = 0.0
+    for j in 0..H { z += st.h[j].max(0.0) * v.out_w[j] }
+    ears.num.sigmoid(z + v.out_b)
+}
+
+/// One step of an LSTM whose four gates are already added up in `g`.
+pub fn lstm(mut g: [f32], mut h: [f32], mut c: [f32]) {
+    let n = h.len()
+    ears.num.sigmoids(mut g[0..2 * n])
+    ears.num.tanhs(mut g[2 * n..3 * n])
+    ears.num.sigmoids(mut g[3 * n..4 * n])
+    for j in 0..n {
+        c[j] = g[n + j] * c[j] + g[j] * g[2 * n + j]
+        h[j] = c[j]
+    }
+    ears.num.tanhs(mut h)
+    for j in 0..n { h[j] = g[3 * n + j] * h[j] }
+}
+
+/// What a convolution over 3 frames sees, frames past the ends being zero: rows of 3 values a channel.
+pub fn im2col(x: [f32], frames: u64, ch: u64, to: u64, stride: u64) -> Vec<f32> {
+    let col = Vec.filled<f32>(to * ch * 3, 0.0)
+    for t in 0..to {
+        for j in 0u64..3 {
+            let at = t * stride + j
+            if at < 1 || at > frames { continue }
+            let s = x[(at - 1) * ch..at * ch]
+            for i in 0..ch { col[(t * ch + i) * 3 + j] = s[i] }
+        }
+    }
+    col
+}

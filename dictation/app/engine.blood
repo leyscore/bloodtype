@@ -1,0 +1,323 @@
+/// The models, in a process of their own that `hearing.blood` starts: sound comes in, words go out. It leaves when nothing more
+/// can come.
+namespace dictation.app
+
+/// What the two say to each other: one byte for which, four for how long, then the thing itself.
+@derive(Copy, Eq, Show)
+enum Note { Begin, Again, Sound, End, Drop, Words, Language, Foreign, NoPack, Done, Rests }
+const NOTES: [Note; 11] = [.Begin, .Again, .Sound, .End, .Drop, .Words, .Language, .Foreign, .NoPack, .Done, .Rests]
+
+fn note(kind: Note, what: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(what.len() + 5)
+    for i in 0..NOTES.len() { if NOTES[i] == kind { out.push(i.to_u8()) } }
+    for i in 0..4 { out.push((what.len() >> (8 * i) & 255).to_u8()) }
+    for b in what { out.push(b) }
+    out
+}
+/// The first whole one, taken out of `all`.
+fn next_note(mut all: Vec<u8>) -> Option<(Note, Vec<u8>)> {
+    if all.len() < 5 { return .None }
+    let end = 5 + number(all, 1, 4)
+    if all.len() < end { return .None }
+    let (kind, what) = (NOTES[std.num.min(all[0].to_u64(), NOTES.len() - 1)], all[5..end].to_vec())
+    all = all[end..].to_vec()
+    .Some((kind, what))
+}
+fn bytes_of(x: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(x.len() * 4)
+    for s in x { let n = std.f32.to_bits(s); for i in 0..4 { out.push((n >> (8 * i.to_u32()) & 255).to_u8()) } }
+    out
+}
+fn sound_in(b: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(number(b, i * 4, 4).to_u32())) }
+    out
+}
+/// How a voice is to be heard, a line for each thing, then the files that are here.
+fn asked(language: str, model: str, have: Vec<str>, shows: bool) -> str { "$language\n$model\n${if shows { "shows" } else { "" }}\n${std.text.join(have, "\n")}" }
+
+fn tell(kind: Note, what: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(note(kind, std.bytes.of_str(what))) catch { _ => {} } }
+
+enum Heard {
+    Begin { language: str, model: str, have: Vec<str>, shows: bool }
+    Again { language: str, model: str, have: Vec<str> }
+    Sound(Vec<f32>)
+    End
+    Drop
+    Leave
+    /// What the language's own thread found.
+    Found(u64, Option<(str, f32)>)
+}
+
+/// The language is asked about each time this much more was said, up to 20 seconds.
+const STEP: u64 = 24000
+const ENOUGH: u64 = 320000
+/// What is kept to write it once more: five minutes.
+const LONGEST: u64 = 4800000
+
+pub fn hears() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
+    let asks = std.sync.Channel.unbounded<Heard>()
+    let (hear, back) = (asks.with_receiver { r => r.share() }, asks.sink())
+    let reader = std.sys.Thread.spawn(Reader { to: asks.sink() }, std.sys.Thread.Options { name: .Some("reading") }, read_parent)
+    // More than four at once gain nearly nothing, and each keeps some memory.
+    provide { Four } { serve(hear, back, models_folder()) }
+    match move reader { .Ok(t) => t.join(), .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Reader { to } = move arg; to.release() } }
+    hear.release()
+    back.release()
+    asks.release()
+    0
+}
+
+linear struct Reader { to: std.sync.Sink<Heard> }
+/// It reads at every moment, so that who speaks never waits for the models.
+fn read_parent(move r: Reader) needs { std.sys.Stdio } {
+    let Reader { to } = move r
+    let rest: Vec<u8> = []
+    loop {
+        let some = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut some) catch { _ => 0 }
+        if n == 0 { break }
+        for b in some.view_of() { rest.push(b) }
+        while next_note(mut rest) is .Some(one) {
+            let (kind, what) = one
+            let _ = match kind {
+                .Begin | .Again => {
+                    let l: Vec<str> = []
+                    for x in std.text.from_utf8_lossy(what).split("\n") { l.push(x.clone()) }
+                    while l.len() < 3 { l.push("") }
+                    let have: Vec<str> = []
+                    for x in l[3..] { if x.len() > 0 { have.push(x.clone()) } }
+                    to.send(if kind == .Begin { .Begin { language: l[0].clone(), model: l[1].clone(), have, shows: l[2].len() > 0 } } else { .Again { language: l[0].clone(), model: l[1].clone(), have } })
+                }
+                .Sound => to.send(.Sound(sound_in(what)))
+                .End => to.send(.End)
+                .Drop => to.send(.Drop)
+                _ => continue
+            }
+        }
+    }
+    let _ = to.send(.Leave)
+    to.release()
+}
+
+/// The pool of threads, of which four at most work at once.
+pub layer Four: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(std.tasks.Tasks.width(), 4) }
+    ..
+}
+
+/// The thread that tells languages: a question at a time.
+linear struct Guess { questions: std.sync.Receiver<(u64, Vec<f32>)>, back: std.sync.Sink<Heard>, dir: str }
+
+fn guess(move g: Guess) needs { std.sys.Fs, std.tasks.Tasks } {
+    let Guess { questions, back, dir } = move g
+    // It can wait a little: it leaves the other processors to the words.
+    provide { ears.par.Few(1) } {
+        let one: Option<ears.lid.Guesser> = .None
+        loop {
+            let q = questions.recv() catch { _ => break }
+            if one is .None { one = open_guesser(dir) }
+            let _ = back.send(.Found(q.0, if one is .Some(x) { x.language(q.1) } else { .None }))
+        }
+    }
+    questions.release()
+    back.release()
+}
+fn open_guesser(dir: str) -> Option<ears.lid.Guesser> needs { std.sys.Fs } {
+    try { .Some(ears.lid.Guesser.parse(ears.voice.read(kept_at(dir, LID))?, ears.vad.Vad.from_onnx(ears.voice.read(kept_at(dir, VAD))?)?)?) } catch { _ => .None }
+}
+
+/// What is known of the voice that is heard, or that was last. Of `models` and `voice`, one or none; the same of `large` and
+/// `long`, for a model other than TinyASR. One of the two voices at most is there.
+struct Voicing {
+    models: Vec<ears.session.Models> = []
+    /// The file they come from.
+    pack: str = ""
+    voice: Vec<ears.voice.Voice> = []
+    large: Vec<ears.large.Large> = []
+    /// Which model is in `large`, and which one the person chose.
+    held: str = ""
+    model: str = ""
+    long: Vec<ears.large.Voice> = []
+    language: str = ""
+    /// Whether its words are shown while they are said.
+    shows: bool = true
+    have: Vec<str> = []
+    sound: Vec<f32> = []
+    /// Which voice this is, how much of it the language was asked about, whether an answer is due, and what it was.
+    n: u64 = 0
+    asked: u64 = 0
+    asking: bool = false
+    spoken: str = ""
+}
+
+/// Ready to hear `language` from the start of the sound. False: its pack is not here.
+fn Voicing.take(mut v: Voicing, language: str, dir: str) -> bool needs { std.sys.Fs, ears.card.Cards, std.tasks.Tasks } {
+    v.language = language.clone()
+    v.voice.clear()
+    v.long.clear()
+    if v.take_large(dir) { return true }
+    let .Some(file) = pack_for(language, v.have) else { return false }
+    if v.pack != file || v.models.len() == 0 {
+        v.models.clear()
+        v.large.clear()
+        v.pack = file.clone()
+        v.models.push(try { ears.voice.models(kept_at(dir, file), ears.voice.read(kept_at(dir, VAD))?)? } catch { _ => return false })
+    }
+    let .Some(l) = ears.voice.language_of(v.models[0], language) else { return false }
+    // A voice that shows nothing on the way is ready sooner at the end.
+    v.voice.push(if v.shows { ears.voice.Voice.new(v.models[0], l) } else { ears.voice.Voice.silent(v.models[0], l) })
+    true
+}
+/// The model that was chosen, if its file is here and it knows the language; not knowing which one is spoken, it tries.
+fn Voicing.take_large(mut v: Voicing, dir: str) -> bool needs { std.sys.Fs, ears.card.Cards, std.tasks.Tasks } {
+    let .Some(m) = model_of(v.model) else { return false }
+    if v.language.len() > 0 && !m.hears(v.language) || v.language.len() == 0 && m.told { return false }
+    if v.held != m.id || v.large.len() == 0 {
+        if !m.here(dir) { return false }
+        // Both at once would be a lot of memory.
+        v.models.clear()
+        v.large.clear()
+        v.held = m.id.clone()
+        v.large.push(try { ears.large.open(m.at(dir), ears.voice.read(kept_at(dir, VAD))?)? } catch { _ => return false })
+    }
+    v.large[0].language = if m.told { v.language.clone() } else { "" }
+    v.long.push(ears.large.Voice.new())
+    true
+}
+fn Voicing.ready(v: Voicing) -> bool { v.voice.len() + v.long.len() > 0 }
+fn Voicing.hear(mut v: Voicing, x: [f32]) -> bool needs { ears.card.Cards, std.tasks.Tasks, std.sys.Clock } {
+    if v.long.len() > 0 { return v.long[0].hear(v.large[0], x) }
+    if v.voice.len() == 0 { return false }
+    v.voice[0].hear(v.models[0], x)
+}
+fn Voicing.finish(mut v: Voicing) needs { ears.card.Cards, std.tasks.Tasks, std.sys.Clock } {
+    if v.long.len() > 0 { v.long[0].end(v.large[0]) }
+    if v.voice.len() > 0 { let _ = v.voice[0].end(v.models[0]) }
+}
+fn Voicing.words(v: Voicing) -> str { if v.long.len() > 0 { v.long[0].words() } else if v.voice.len() > 0 { v.voice[0].words() } else { "" } }
+
+fn serve(asks: std.sync.Receiver<Heard>, back: std.sync.Sink<Heard>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
+    let questions = std.sync.Channel.unbounded<(u64, Vec<f32>)>()
+    let hear = questions.with_receiver { r => r.share() }
+    let guesser = std.sys.Thread.spawn(Guess { questions: move hear, back: back.share(), dir: dir.clone() }, std.sys.Thread.Options { name: .Some("language") }, guess)
+    let v = Voicing {}
+    loop {
+        let a = asks.recv() catch { _ => break }
+        match move a {
+            .Begin { language, model, have, shows } => {
+                v.shows = shows
+                v.n += 1
+                v.sound.clear()
+                v.asked = 0
+                v.asking = false
+                v.spoken = ""
+                v.have = move have
+                v.model = move model
+                let _ = v.take(language, dir)
+                match listen(mut v, asks, questions, dir) { .Some(true) => finish(mut v, asks, questions, dir), .Some(false) => {}, .None => break }
+                tell(.Rests, "")
+            }
+            .Again { language, model, have } => {
+                v.have = move have
+                v.model = move model
+                if v.take(language, dir) {
+                    let all = v.sound.clone()
+                    let at: u64 = 0
+                    while at < all.len() { let end = std.num.min(at + 8000, all.len()); if v.hear(all[at..end]) { tell(.Words, v.words()) }; at = end }
+                    v.finish()
+                    tell(.Done, "${v.language}\n${v.words()}")
+                } else { tell(.NoPack, "") }
+                tell(.Rests, "")
+            }
+            .Leave => break
+            _ => {}
+        }
+    }
+    questions.close()
+    match move guesser { .Ok(t) => t.join(), .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Guess { questions: q, back: b, .. } = move arg; q.release(); b.release() } }
+    questions.release()
+}
+
+fn Voicing.question(mut v: Voicing, questions: std.sync.Channel<(u64, Vec<f32>)>) {
+    let n = std.num.min(v.sound.len(), ENOUGH)
+    v.asked = v.sound.len()
+    v.asking = questions.send((v.n, v.sound[..n].to_vec())) is .Ok(_)
+}
+
+/// The language that is spoken is known: the one that is written follows it, when its pack is here.
+fn Voicing.found(mut v: Voicing, n: u64, what: Option<(str, f32)>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
+    if n != v.n { return }
+    v.asking = false
+    let .Some((code, _)) = what else { return }
+    v.spoken = code.clone()
+    tell(.Language, code)
+    if code == v.language && v.ready() { return }
+    let knows = if model_of(v.model) is .Some(m) { m.hears(code) && m.here(dir) } else { false }
+    // It writes all of its languages without being told which.
+    if knows && v.long.len() > 0 && !v.large[0].must_be_told() { v.language = code.clone(); return }
+    if !knows && pack_for(code, v.have) is .None { if tongue_of(code) is .Some(_) { tell(.Foreign, code) }; return }
+    if v.take(code, dir) { let all = v.sound.clone(); if v.hear(all) { tell(.Words, v.words()) } }
+}
+
+/// While the keys are held. True: to be finished; false: forgotten; `.None`: the app leaves.
+fn listen(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Channel<(u64, Vec<f32>)>, dir: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
+    let ending = false
+    while !ending {
+        // All that came meanwhile is heard at once.
+        let x: Vec<f32> = []
+        let next = Option.Some(asks.recv() catch { _ => return .None })
+        loop {
+            match move next {
+                .Some(.Sound(some)) => for s in some { x.push(s) }
+                .Some(.End) => { ending = true; break }
+                .Some(.Drop) => return .Some(false)
+                .Some(.Leave) => return .None
+                .Some(.Found(n, what)) => v.found(n, what, dir)
+                .Some(_) => {}
+                .None => break
+            }
+            next = match move asks.try_recv() { .Ok(a) => .Some(a), .Err(_) => .None }
+        }
+        if x.len() == 0 { continue }
+        if v.sound.len() < LONGEST { for s in x { v.sound.push(s) } }
+        if v.hear(x) && !ending { tell(.Words, v.words()) }
+        if v.spoken.len() == 0 && !v.asking && v.asked < ENOUGH && v.sound.len() >= v.asked + STEP { v.question(questions) }
+    }
+    .Some(true)
+}
+
+fn finish(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Channel<(u64, Vec<f32>)>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
+    // Most of the large ones need no language to write the last words.
+    if v.long.len() > 0 { if !v.large[0].must_be_told() { v.finish() } }
+    // Less than half a second says nothing of a language.
+    if v.spoken.len() == 0 && v.sound.len() > 8000 {
+        if !v.asking && v.asked < std.num.min(v.sound.len(), ENOUGH) { v.question(questions) }
+        while v.asking {
+            match move asks.recv_timeout(3000000000) {
+                .Ok(.Found(n, what)) => v.found(n, what, dir)
+                .Ok(.Drop) => return
+                .Ok(_) => {}
+                .Err(_) => break
+            }
+        }
+    }
+    v.finish()
+    // Nothing was written, or in the wrong language: `Foreign` said which one it is.
+    let language = if v.spoken.len() > 0 { v.spoken.clone() } else if v.long.len() > 0 && v.long[0].language.len() > 0 { v.long[0].language.clone() } else { v.language.clone() }
+    tell(.Done, "$language\n${v.words()}")
+}
+
+test "what one process says is the same for the other, even in pieces" {
+    let x: Vec<f32> = [0.5, -0.25, 0.0]
+    let all = note(.Sound, bytes_of(x))
+    for b in note(.Done, std.bytes.of_str("fr\nDéjà là.")) { all.push(b) }
+    let last = all.pop()?
+    let first = next_note(mut all)
+    assert first is .Some(f) && f.0 == .Sound && sound_in(f.1) == x
+    assert next_note(mut all) is .None
+    all.push(last)
+    let second = next_note(mut all)
+    assert second is .Some(f) && f.0 == .Done && std.text.from_utf8_lossy(f.1) == "fr\nDéjà là."
+    assert all.len() == 0
+}

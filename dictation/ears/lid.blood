@@ -1,0 +1,342 @@
+//! Which language is spoken: Whisper-tiny's encoder, one vector out of all its frames, and a
+//! probability for each language.
+namespace ears.lid
+
+const FFT: u64 = 400
+const HOP: u64 = 160
+const BINS: u64 = 201
+/// Nothing after 30 s is heard.
+const MOST: u64 = 480000
+
+/// A layer norm.
+struct Norm {
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+struct Layer {
+    n1: Norm,
+    q: ears.linear.Linear,
+    k: ears.linear.Linear,
+    v: ears.linear.Linear,
+    o: ears.linear.Linear,
+    n2: Norm,
+    up: ears.linear.Linear,
+    down: ears.linear.Linear,
+}
+
+pub struct Guesser {
+    mels: u64,
+    d: u64,
+    heads: u64,
+    pub langs: Vec<str>,
+    /// Power spectrum to mel bands; sound to spectrum (Hann window, cosines and sines).
+    filters: ears.linear.Linear,
+    dft: ears.linear.Linear,
+    pos: Vec<f32>,
+    conv1: ears.linear.Linear,
+    conv2: ears.linear.Linear,
+    layers: Vec<Layer>,
+    out: Norm,
+    pool: Vec<f32>,
+    pool_b: f32,
+    norm: Norm,
+    head: ears.linear.Linear,
+    vad: ears.vad.Vad,
+}
+
+fn wrong(why: str) -> ears.tensors.Wrong { ears.tensors.Wrong { why: why.clone() } }
+
+/// A tensor of rows x cols: floats, or 4 bits with a scale for each group.
+fn tensor(b: [u8], mut r: ears.tensors.Reader, rows: u64, cols: u64) -> Vec<f32> fails { ears.tensors.Wrong } {
+    let kind = b[r.take(b, 1)?]
+    if r.word(b)? != rows || r.word(b)? != cols { fail wrong("unexpected tensor shape") }
+    let n = rows * cols
+    let out = Vec.with_capacity<f32>(n)
+    if kind == 0 {
+        let at = r.take(b, n * 4)?
+        for i in 0..n { out.push(ears.tensors.f32_at(b, at + 4 * i)) }
+        return out
+    }
+    if kind != 1 { fail wrong("unknown tensor kind") }
+    let group = r.word(b)?
+    if group == 0 || n % group != 0 || n % 2 != 0 { fail wrong("bad quantization group") }
+    let s = r.take(b, n / group * 2)?
+    let at = r.take(b, n / 2)?
+    for g in 0..n / group {
+        let scale = ears.tensors.half(b[s + 2 * g].to_u32() | (b[s + 2 * g + 1].to_u32() << 8))
+        for i in g * group..(g + 1) * group {
+            let two = b[at + i / 2].to_i32()
+            out.push(((if i % 2 == 0 { two & 15 } else { two >> 4 }) - 8).to_f32() * scale)
+        }
+    }
+    out
+}
+
+fn norm_of(b: [u8], mut r: ears.tensors.Reader, d: u64) -> Norm fails { ears.tensors.Wrong } {
+    let w = tensor(b, mut r, d, 1)?
+    Norm { w, b: tensor(b, mut r, d, 1)? }
+}
+
+fn linear(b: [u8], mut r: ears.tensors.Reader, rows: u64, cols: u64, bias: bool) -> ears.linear.Linear fails { ears.tensors.Wrong } {
+    let w = tensor(b, mut r, rows, cols)?
+    plain(w, rows, cols, if bias { tensor(b, mut r, rows, 1)? } else { Vec.new() })
+}
+
+fn plain(w: [f32], rows: u64, cols: u64, move bias: Vec<f32>) -> ears.linear.Linear {
+    ears.linear.Linear { w: .F32(ears.linear.Packed.from_rows(w, rows, cols)), b: move bias }
+}
+
+/// Reads a "TLID" file; `vad` finds the speech in what it is given.
+pub fn Guesser.parse(b: [u8], move vad: ears.vad.Vad) -> Guesser fails { ears.tensors.Wrong } {
+    let r = ears.tensors.Reader { at: 0 }
+    let at = r.take(b, 4)?
+    if b[at] != 84 || b[at + 1] != 76 || b[at + 2] != 73 || b[at + 3] != 68 || r.word(b)? != 1 { fail wrong("not a tinylid v1 model file") }
+    let mels = r.word(b)?
+    let d = r.word(b)?
+    let heads = r.word(b)?
+    let layers = r.word(b)?
+    let n = r.word(b)?
+    if heads == 0 || d == 0 || d % heads != 0 || d % 2 != 0 || layers > 64 || mels == 0 || mels > 1024 || d > 8192 || n > 4096 { fail wrong("bad model header") }
+    let ffn = Vec.new<u64>()
+    for _ in 0..layers {
+        let f = r.word(b)?
+        if f > 65536 { fail wrong("bad model header") }
+        ffn.push(f)
+    }
+    let langs = Vec.new<str>()
+    for _ in 0..n {
+        let len = b[r.take(b, 1)?].to_u64()
+        let at = r.take(b, len)?
+        // a code may carry close languages after a zero: not used here
+        let k: u64 = 0
+        while k < len && b[at + k] != 0 { k += 1 }
+        let code = std.text.from_utf8_slice(b[at..at + k]) catch { _ => fail wrong("bad language code") }
+        langs.push(if code == "ckb" { "ku-Sorani" } else if code == "kmr" { "ku-Kurmanji" } else { code })
+    }
+    let at = r.take(b, mels * BINS * 4)?
+    let bands = Vec.with_capacity<f32>(mels * BINS)
+    for i in 0..mels * BINS { bands.push(ears.tensors.f32_at(b, at + 4 * i)) }
+    let conv1 = linear(b, mut r, d, mels * 3, true)?
+    let conv2 = linear(b, mut r, d, d * 3, true)?
+    let ls = Vec.new<Layer>()
+    for f in ffn {
+        let n1 = norm_of(b, mut r, d)?
+        let q = linear(b, mut r, d, d, true)?
+        let k = linear(b, mut r, d, d, false)?
+        let v = linear(b, mut r, d, d, true)?
+        let o = linear(b, mut r, d, d, true)?
+        let n2 = norm_of(b, mut r, d)?
+        let up = linear(b, mut r, f, d, true)?
+        let down = linear(b, mut r, d, f, true)?
+        ls.push(Layer { n1, q, k, v, o, n2, up, down })
+    }
+    let out = norm_of(b, mut r, d)?
+    let pool = tensor(b, mut r, 1, d)?
+    let pool_b = tensor(b, mut r, 1, 1)?[0]
+    let norm = norm_of(b, mut r, d)?
+    let head = linear(b, mut r, n, d, true)?
+    if r.at != b.len() { fail wrong("trailing bytes in model file") }
+    Guesser { mels, d, heads, langs, filters: plain(bands, mels, BINS, Vec.new()), dft: plain(waves(), 2 * BINS, FFT, Vec.new()), pos: places(MOST / HOP / 2, d), conv1, conv2, layers: ls, out, pool, pool_b, norm, head, vad: move vad }
+}
+
+const TURN: f64 = 6.283185307179586
+
+/// Rows 2k and 2k + 1: the cosine and the sine of frequency k, under a Hann window.
+fn waves() -> Vec<f32> {
+    let b = Vec.filled<f32>(2 * BINS * FFT, 0.0)
+    for k in 0..BINS {
+        for n in 0..FFT {
+            let w = 0.5 - 0.5 * std.f64.cos(TURN * n.to_f64() / FFT.to_f64())
+            let a = TURN * ((k * n) % FFT).to_f64() / FFT.to_f64()
+            b[2 * k * FFT + n] = (w * std.f64.cos(a)).to_f32()
+            b[(2 * k + 1) * FFT + n] = (w * std.f64.sin(a)).to_f32()
+        }
+    }
+    b
+}
+
+/// Whisper's positions: sines, then cosines.
+fn places(len: u64, d: u64) -> Vec<f32> {
+    let half = d / 2
+    let step = std.f64.ln(10000.0) / (half - 1).to_f64()
+    let p = Vec.filled<f32>(len * d, 0.0)
+    for i in 0..half {
+        let f = std.f64.exp(-step * i.to_f64())
+        for t in 0..len {
+            let a = t.to_f64() * f
+            p[t * d + i] = std.f64.sin(a).to_f32()
+            p[t * d + half + i] = std.f64.cos(a).to_f32()
+        }
+    }
+    p
+}
+
+/// The speech in `x` (16 kHz), end to end, without music, noise and silence: from a chunk above 0.5
+/// to 0.1 s below 0.35, 0.25 s at least, and 0.2 s more on both sides.
+pub fn Guesser.speech(g: Guesser, x: [f32]) -> Vec<f32> {
+    let chunk = ears.vad.CHUNK
+    let st = ears.vad.State.new()
+    let found = Vec.new<(u64, u64)>()
+    let start: Option<u64> = .None
+    let quiet: Option<u64> = .None
+    let end = x.len() / chunk * chunk
+    for i in 0..x.len() / chunk {
+        let at = i * chunk
+        let p = g.vad.chunk(mut st, x[at..at + chunk])
+        if start is .Some(s) {
+            if p > 0.35 {
+                quiet = .None
+                continue
+            }
+            let q = quiet ?? at
+            quiet = .Some(q)
+            if at + chunk - q >= 1600 {
+                if q - s >= 4000 { found.push((s, q)) }
+                start = .None
+                quiet = .None
+            }
+        } else if p > 0.5 {
+            start = .Some(at)
+        }
+    }
+    if start is .Some(s) {
+        let e = quiet ?? end
+        if e - s >= 4000 { found.push((s, e)) }
+    }
+    let out = Vec.new<f32>()
+    let done: u64 = 0
+    for (s, e) in found {
+        let a = if s > 3200 { s - 3200 } else { 0 }
+        let b = if e + 3200 < x.len() { e + 3200 } else { x.len() }
+        if a < done { a = done }
+        if b > a { ears.num.append(mut out, x[a..b]) }
+        done = b
+    }
+    out
+}
+
+/// How likely each language is, in the first 30 s of `x`.
+pub fn Guesser.guess(g: Guesser, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = if x.len() < MOST { x.len() } else { MOST }
+    // whole frames of 20 ms
+    let t = (n + 2 * HOP - 1) / (2 * HOP)
+    if t == 0 { t = 1 }
+    let all = x[..n].to_vec()
+    while all.len() < t * 2 * HOP { all.push(0.0) }
+    let heard = n / (2 * HOP)
+    if heard == 0 { heard = 1 }
+    g.classify(g.log_mel(all), t, heard)
+}
+
+/// Whisper's log-mel spectrum: a row for every 10 ms.
+fn Guesser.log_mel(g: Guesser, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let rows = x.len() / HOP
+    let last = x.len().to_i64() - 1
+    let windows = Vec.with_capacity<f32>(rows * FFT)
+    for t in 0..rows {
+        for j in 0..FFT {
+            // each window is centered; the sound is mirrored at both ends
+            let i = (t * HOP + j).to_i64() - (FFT / 2).to_i64()
+            if i < 0 { i = -i }
+            if i > last { i = 2 * last - i }
+            windows.push(x[(if i < 0 { 0 } else { i }).to_u64()])
+        }
+    }
+    let spec = g.dft.apply(windows, rows)
+    let power = Vec.with_capacity<f32>(rows * BINS)
+    for i in 0..rows * BINS { power.push(spec[2 * i] * spec[2 * i] + spec[2 * i + 1] * spec[2 * i + 1]) }
+    let mel = g.filters.apply(power, rows)
+    for i in 0..mel.len() { mel[i] = std.f32.log10(mel[i].max(0.0000000001)) }
+    let floor = ears.num.largest(mel) - 8.0
+    for i in 0..mel.len() { mel[i] = (mel[i].max(floor) + 4.0) / 4.0 }
+    mel
+}
+
+/// `t` frames of 20 ms, of which the first `heard` are real sound.
+fn Guesser.classify(g: Guesser, mel: [f32], t: u64, heard: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = g.d
+    let h = g.conv1.apply(ears.vad.im2col(mel, 2 * t, g.mels, 2 * t, 1), 2 * t)
+    ears.num.gelu(mut h)
+    let x = g.conv2.apply(ears.vad.im2col(h, 2 * t, d, t, 2), t)
+    ears.num.gelu(mut x)
+    ears.num.add(mut x, g.pos[..t * d])
+    for i in 0..g.layers.len() {
+        // only the real sound is read after the last layer
+        x = g.layers[i].run(x, t, if i + 1 == g.layers.len() { heard } else { t }, g.heads)
+    }
+    g.out.run(mut x)
+    // the frames that matter most weigh most
+    let score = Vec.with_capacity<f32>(heard)
+    for i in 0..heard { score.push(dot(x[i * d..(i + 1) * d], g.pool) + g.pool_b) }
+    ears.num.softmax(mut score)
+    let one = Vec.filled<f32>(d, 0.0)
+    for i in 0..heard { ears.num.axpy1(mut one, score[i], x[i * d..(i + 1) * d]) }
+    g.norm.run(mut one)
+    let p = g.head.here(one, 1)
+    ears.num.softmax(mut p)
+    p
+}
+
+/// The rows of x moved to mean 0 and variance 1, then scaled.
+fn Norm.run(n: Norm, mut x: [f32]) {
+    let d = n.w.len()
+    for i in 0..x.len() / d { n.row(mut x[i * d..(i + 1) * d]) }
+}
+
+fn Norm.row(n: Norm, mut x: [f32]) {
+    let d = n.w.len()
+    let mean = ears.num.total(x) / d.to_f32()
+    let sum: f32 = 0.0
+    for v in x { sum += (v - mean) * (v - mean) }
+    let inv = 1.0 / (sum / d.to_f32() + 0.00001).sqrt()
+    for j in 0..d { x[j] = (x[j] - mean) * inv * n.w[j] + n.b[j] }
+}
+
+fn dot(a: [f32], b: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..a.len() { s += a[i] * b[i] }
+    s
+}
+
+/// A transformer layer over t rows; only the first `rows` come out.
+fn Layer.run(l: Layer, x: [f32], t: u64, rows: u64, heads: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = x.len() / t
+    let dh = d / heads
+    let h = x.to_vec()
+    l.n1.run(mut h)
+    let q = l.q.apply(h, rows)
+    ears.num.scale(mut q, 1.0 / dh.to_f32().sqrt())
+    let k = l.k.apply(h, t)
+    let v = l.v.apply(h, t)
+    let which = Vec.new<u64>()
+    for i in 0..heads { which.push(i) }
+    let parts = std.tasks.par_map(which, { i: u64 => {
+        let qh = Vec.with_capacity<f32>(rows * dh)
+        for r in 0..rows { ears.num.append(mut qh, q[r * d + i * dh..r * d + (i + 1) * dh]) }
+        let att = ears.linear.Packed.from_rows_at(k, d, i * dh, t, dh).times(qh, rows, [])
+        for r in 0..rows { ears.num.softmax(mut att[r * t..(r + 1) * t]) }
+        ears.linear.Packed.from_cols_at(v, d, i * dh, t, dh).times(att, rows, [])
+    } })
+    let all = Vec.with_capacity<f32>(rows * d)
+    for r in 0..rows { for i in 0..heads { ears.num.append(mut all, parts[i][r * dh..(r + 1) * dh]) } }
+    let y = x[..rows * d].to_vec()
+    ears.num.add(mut y, l.o.apply(all, rows))
+    let h = y.clone()
+    l.n2.run(mut h)
+    let f = l.up.apply(h, rows)
+    ears.num.gelu(mut f)
+    ears.num.add(mut y, l.down.apply(f, rows))
+    y
+}
+
+/// The language of `x` (16 kHz) and how sure that is; None: too little speech, or not sure enough.
+pub fn Guesser.language(g: Guesser, x: [f32]) -> Option<(str, f32)> needs { std.tasks.Tasks } {
+    let heard = g.speech(x)
+    if heard.len() < 24000 { return .None }
+    let p = g.guess(heard)
+    let best: u64 = 0
+    for i in 0..p.len() { if p[i] > p[best] { best = i } }
+    if p[best] < (if heard.len() >= 64000 { 0.8 } else { 0.9 }) { return .None }
+    .Some((g.langs[best].clone(), p[best]))
+}

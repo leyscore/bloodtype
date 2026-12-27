@@ -1,0 +1,14 @@
+/// `dictation.app`: Bloodtype. Hold a key anywhere, speak, and the words are written in the app in front.
+/// Without argument it stays by the clock, small, and hears; with `--window` it is the window: the first launch, and what
+/// was said, the words, the languages and the settings. The window's memory leaves with it.
+Package {
+    name: "dictation.app"
+    entry: "dictation.app.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Process, .Scheduler, .Random]
+    test_caps: [.Fs, .Stdio, .Env, .Clock, .Process, .Scheduler, .Random]
+    deps: [
+        Dep { name: "ears", caps: [.Fs, .Clock, .Scheduler], allow_ffi: true }, Dep { name: "dictation.reach", allow_ffi: true }, Dep { name: "dictation.sound", allow_ffi: true }, Dep { name: "dictation.art", caps: [.Scheduler] }
+        Dep { name: "ui", allow_ffi: true }, Dep { name: "ui.tokens" }
+    ]
+    ffi: Ffi { symbols: ["dictation_reach_*", "dictation_sound_*", "blood_ui_post_event"] }
+}

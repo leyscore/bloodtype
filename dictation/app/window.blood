@@ -1,0 +1,448 @@
+/// The window: another process, that the one that stays starts. It draws itself, takes the keys while it asks for them, and
+/// says on its output what changed. What it holds leaves with it.
+namespace dictation.app
+
+@derive(Copy, Eq)
+enum Step {
+    /// The first launch: a drop falls and becomes a key, then the keyboard.
+    Open
+    Key
+    /// The keys are held, a voice is heard, its language is known.
+    Speak
+    Known
+    Tongues
+    Bring
+    Ready
+    /// The inside, every day.
+    Home
+}
+@derive(Copy, Eq)
+enum Room { Said, Text, Tongues, Model, Tune }
+@derive(Copy, Eq)
+enum List { None, Microphone, Kept, Letters, Board }
+@derive(Copy, Eq)
+enum Flip { Live, Sounds, Boot, OnePress, Hush, Tidy, Mend, Small, NoStop, AsHeard }
+
+enum Msg {
+    Beat
+    Press(f32, f32), Lift
+    Take, Cancel, ToKeys, ToVoice, ToTongues, Bring, Stop, Finish, Again
+    Tongue(str), Seek(str)
+    Go(Room), Look(str), Copy(i64), Forget(i64), Raw(i64), ForgetAll
+    Heard(u64, str), Written(u64, str), AddWord, DropWord(u64)
+    Turn(Flip), Trial(str)
+    AddPlace, PlaceName(u64, str), TurnPlace(u64, Flip), DropPlace(u64)
+    DropTongue(str)
+    UseModel(str), BringModel(str), KeepModel(str), UseLent, DropModel(str), StopModel, Facts(str)
+    Show(List), Pick(str), More
+}
+
+linear struct Win {
+    c: Choices
+    ours: Ours
+    step: Step
+    /// Come from the settings, where one goes back.
+    back: bool
+    /// Seconds since the step began, and since the window opened.
+    t: f32, all: f32
+    w: f32, h: f32, k: f32
+    /// What is said at the top. `n` changes with it, so that it comes in again.
+    head: str, sub: str, n: u64
+    /// What is written on the keys that write.
+    signs: Vec<(u8, str)>
+    /// The keys that were pressed, shown in place of the title; whether they are good.
+    shown: Vec<u8>, worth: Worth
+    sel: Vec<u8>
+    down: Vec<u8>
+    letters: Letters
+    board: dictation.art.Keyboard
+    board_at: f32
+    keys_picture: dictation.art.Picture, keys_image: ui.ImageId, keys_new: bool, keys_part: Vec<u8>, keys_k: f32
+    pool: Pool
+    pool_image: ui.ImageId, pool_new: bool
+    logo: ui.ImageId, white_logo: ui.ImageId
+    hold: dictation.reach.Hold
+    ears: Option<Ears>
+    fetch: Option<Fetch>
+    /// How far the download is, and what it is for: a language, or what is needed to know them.
+    got: f32, fetching: str, fetch_failed: bool, basics: bool
+    /// The model that comes, or that stopped on the way, and those that are here.
+    bringing: str, models_here: Vec<str>
+    /// The one whose card is open on all that is known of it.
+    opened: str
+    /// Those that other apps fetched, and those kept from them.
+    lent: Vec<Model>, lent_at: u64
+    hears: bool, waits: bool
+    foreign: str, phrase: str, tongue: str, seek: str
+    room: Room, list: List, look: str, raw: i64, copied: i64, going: i64
+    diary: Vec<Said>, diary_at: i64, looked: f32, most: u64
+    offer_list: Vec<(str, str, u64)>, packs_here: Vec<(str, str, u64)>, zone: i64
+    trial: str
+    microphones: Vec<str>, boots: bool, now: i64
+    taps: u32
+    /// The voice, as it is drawn: how loud it was, the newest first, what came and is not drawn yet, the time since the
+    /// last bar, how much of the row is there, when a drop last left it, and since when the language is known.
+    waves: Vec<f32>, coming: Vec<f32>, wave_at: f32, graph: f32, dropped: f32, known: f32
+    heard_in: str
+    leaves: bool
+    says: Vec<str>
+}
+
+/// How the liquid is, and how it wants to be.
+struct Pool { grow: f32 = 0.0, speed: f32 = 0.0, flood: f32 = 0.0, kick: f32 = 0.0, to_grow: f32 = 0.0, to_flood: f32 = 0.0, to_kick: f32 = 0.0, edge: f32 = -9999.0, cut: f32 = -9999.0, balls: Vec<Fly> = [], over: bool = false }
+@derive(Copy)
+struct Fly { x: f32, y: f32, r: f32, vx: f32 = 0.0, vy: f32 = 0.0, g: f32 = 0.0 }
+
+fn page_of(name: str) -> Room { match name { "settings" => .Tune, "text" => .Text, "languages" => .Tongues, "model" => .Model, _ => .Said } }
+
+linear struct Listener { to: std.sync.Sink<str> }
+/// Reads what the one that stays says, a line at a time, until it says nothing more.
+fn listen_parent(move l: Listener) needs { std.sys.Stdio } {
+    let Listener { to } = move l
+    let rest = ""
+    loop {
+        let some = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut some) catch { _ => 0 }
+        if n == 0 { break }
+        rest.push(std.text.from_utf8_lossy(some.view_of()))
+        loop { let i = rest.find("\n") catch { _ => break }; let _ = to.send(rest[..i].clone()); rest = rest[i + 1..].clone() }
+    }
+    let _ = to.send("gone")
+    to.release()
+}
+
+fn tell_parent(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch { _ => {} } }
+
+pub fn window(page: str) -> u8 needs { dictation.reach.Native, dictation.sound.Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, ears.card.Cards, std.tasks.Tasks, ui.WindowHost, PostEvent } {
+    let c = choices()
+    let first = c.keys.len() == 0
+    let sh = ui.Window.open(900.0, 600.0, NAME, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 760.0, min_h_pt: 540.0 })
+    if !sh.is_open() { std.sys.Stdio.eprintln("bloodtype: the window could not open"); return 2 }
+    load_fonts(mut sh)
+    let bold = std.enc.base64_decode_vec(ONEST_SEMIBOLD, .Standard) catch { _ => [] }
+    dictation.reach.use_font(bold)
+    let _ = dictation.reach.begin(false)
+    let words_ = std.sync.Channel.unbounded<str>()
+    let reader = std.sys.Thread.spawn(Listener { to: words_.sink() }, std.sys.Thread.Options { name: .Some("parent") }, listen_parent)
+    let ours = ours_of(dictation.reach.tongue())
+    let s = Win {
+        letters: letters_of(if c.letters.len() > 0 { c.letters } else { dictation.reach.tongue() })
+        c, ours, step: .Home, back: false, t: 0.0, all: 0.0, w: 900.0, h: 600.0, k: 1.0, head: "", sub: "", n: 0, signs: [], shown: [], worth: .More, sel: [], down: []
+        board: dictation.art.Keyboard { room: dictation.art.room() }, board_at: 0.0, keys_picture: dictation.art.Picture {}, keys_image: ui.ImageId.none(), keys_new: false, keys_part: [], keys_k: 0.0
+        pool: Pool {}, pool_image: ui.ImageId.none(), pool_new: false, logo: ui.ImageId.none(), white_logo: ui.ImageId.none(), hold: dictation.reach.Hold {}, ears: .None, fetch: .None, got: 0.0, fetching: "", fetch_failed: false, basics: false, bringing: "", opened: " ", models_here: [], lent: [], lent_at: 0, hears: false, waits: false
+        foreign: "", phrase: "", tongue: "", seek: "", room: page_of(page), list: .None, look: "", raw: 0, copied: 0, going: 0, diary: [], diary_at: 0, looked: 0.0, most: 60, offer_list: [], packs_here: [], zone: dictation.reach.zone(), trial: "", microphones: [], boots: false, now: 0, taps: 7, waves: [], coming: [], wave_at: 0.0, graph: 0.0, dropped: 0.0, known: -1.0, heard_in: "", leaves: false, says: []
+    }
+    s.sel = s.c.keys.clone()
+    if first { s.open_first() } else { s.go_home() }
+    let scene = ui.Scene.new<Msg>(900.0, 600.0)
+    let last = std.sys.Clock.now()
+    let was_seen = false
+    wake(sh.host_handle())
+    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                let (w, h) = (scene.draft.width(), scene.draft.height())
+                let scale = match sh.window_display() { .Some(d) => d.scale, .None => 1.0 }
+                s.sized(w, h, if scale >= 1.0 && scale < 4.0 { scale } else { 1.0 })
+                s.press_pictures(mut sh)
+                draw_window(s, mut scene.draft)
+                let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
+                drv = move next_d
+                pump = move next_p
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut scene)
+                if msg is .Beat {
+                    let now = std.sys.Clock.now()
+                    let dt = std.f32.min((now - last).to_f32() / 1000000000.0, 0.05)
+                    last = now
+                    loop {
+                        match move words_.try_recv() {
+                            .Ok(line) => { if line == "gone" { s.leaves = true } else { if s.step == .Home { s.room = page_of(line); s.list = .None }; sh.set_visible(true) } }
+                            .Err(_) => break
+                        }
+                    }
+                    let busy = s.beat(dt)
+                    // Covered or put away, it draws nearly nothing.
+                    let here = dictation.reach.seen()
+                    was_seen = was_seen || here
+                    sink.after(std.time.millis(if !here && was_seen { 250 } else if busy { 8 } else { 60 }), Msg.Beat)
+                } else { s.on(move msg) }
+                for l in s.says { tell_parent(l) }
+                s.says.clear()
+                if s.leaves { sink.quit() }
+                ui.dispatch_commit(mut scene, move sink)
+                pump = .Draw
+            }
+        }
+    }
+    sh.close()
+    dictation.reach.end()
+    let Win { ears, fetch, .. } = move s
+    match move ears { .Some(e) => e.close(), .None => {} }
+    match move fetch { .Some(f) => f.end(), .None => {} }
+    // The other one closes our input, and its reader ends.
+    tell_parent("bye")
+    match move reader {
+        .Ok(t) => t.join()
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Listener { to } = move arg; to.release() }
+    }
+    words_.release()
+    0
+}
+
+fn Win.say(mut s: Win, french: str, english: str, sub_french: str, sub_english: str) {
+    s.head = s.ours.say(french, english)
+    s.sub = s.ours.say(sub_french, sub_english)
+    s.shown.clear()
+    s.n += 1
+}
+fn Win.enter(mut s: Win, step: Step) { s.step = step; s.t = 0.0 }
+
+/// The keyboard of the system and of the letters that were chosen.
+fn Win.build_board(mut s: Win) needs { dictation.reach.Native } {
+    let system = s.c.system()
+    s.board.caps = system.caps()
+    s.board.caps.push(dictation.art.Cap { code: 0, w: 1.35, wide: 1.35, x: 0.0, y: 0.02, z: 0.6, tilt: 0.0, hidden: true })
+    s.signs.clear()
+    for i in 0..s.board.caps.len() { s.write_cap(i, 72.0) }
+    s.shine()
+    s.keys_new = true
+}
+/// Its name, as it is drawn: a keyboard may differ from those we know.
+fn Win.name_of(s: Win, key: u8, alone: bool) -> str { for x in s.signs { if x.0 == key { return x.1.clone() } }; s.letters.name_of(s.c.system(), key, alone, s.ours) }
+/// Writes on a key, so many pixels a unit.
+fn Win.write_cap(mut s: Win, i: u64, d: f32) needs { dictation.reach.Native } {
+    let c = s.board.caps[i].clone()
+    if c.code == 0 { s.board.caps[i].legend = dictation.art.Legend {}; return }
+    let system = s.c.system()
+    let text = s.letters.on(system, c.code)
+    // What the keyboard that is plugged in really writes, when it is this one that is shown.
+    if s.c.letters.len() == 0 && system == system_here() { if SIGNS.any({ k => k == c.code }) { if dictation.reach.letter(c.code) is .Some(u) { text = std.text.upper(std.text.from_scalar(u)); if text.char_count() != 1 { text = std.text.from_scalar(u) }; s.signs.push((c.code, text.clone())) } } }
+    let px = (if text.char_count() == 1 { 0.34f32 } else { 0.25f32 }) * d
+    let line = dictation.reach.draw_line(text, px, 600)
+    let room = std.f32.clamp(c.w, 0.8, 1.75) * 0.74 * d
+    if line.w.to_f32() > room { line = dictation.reach.draw_line(text, px * room / line.w.to_f32(), 600) }
+    s.board.caps[i].legend = dictation.art.Legend { w: line.w + 2, h: line.h + 2, scale: d, cover: framed(line) }
+}
+/// With an empty edge, so that it ends softly.
+fn framed(l: dictation.reach.Line) -> Vec<u8> {
+    let out = Vec.filled<u8>((l.w + 2) * (l.h + 2), 0)
+    for y in 0..l.h { for x in 0..l.w { out[(y + 1) * (l.w + 2) + x + 1] = l.cover[y * l.w + x] } }
+    out
+}
+/// Which keys are lit: those that can be taken now.
+fn Win.shine(mut s: Win) {
+    let system = s.c.system()
+    for i in 0..s.board.caps.len() {
+        let code = s.board.caps[i].code
+        let on = s.sel.contains(code)
+        let alone = system.worth([code], s.ours)
+        let can = on || (if s.sel.len() == 1 { system.worth([s.sel[0], code], s.ours) == .Good } else { !(alone is .No(_)) })
+        if s.board.caps[i].can != can || s.board.caps[i].chosen != on { s.keys_part.push(code) }
+        s.board.caps[i].can = can
+        s.board.caps[i].chosen = on && s.step == .Key
+        if s.step == .Key { s.board.caps[i].fill = if on { 1.0 } else { 0.0 } }
+    }
+}
+
+fn Win.sized(mut s: Win, w: f32, h: f32, k: f32) {
+    if s.w == w && s.h == h && s.k == k { return }
+    s.w = w; s.h = h; s.k = k
+    s.keys_new = true
+    s.pool_new = true
+}
+
+/// Where the pool and the keys that came near are.
+fn Win.spot(s: Win) -> (f32, f32, f32, f32) {
+    if s.step == .Home { return ((s.w - side_wide()) * 0.76, 98.0, 90.0, 66.0) }
+    let h = std.f32.min(170.0, s.h * 0.32)
+    let w = if s.sel.len() > 1 && s.step != .Open { std.f32.min(h * 2.5, s.w * 0.84) } else { h * 1.35 }
+    (s.w / 2.0, s.h * (if s.step == .Open { 0.55f32 } else { 0.50f32 }), w / 2.0, h / 2.0)
+}
+
+fn Win.sees_keys(s: Win) -> bool { s.board.board && s.board.sunk < 1.0 || s.board.caps.any({ c => c.near > 0.0 }) }
+fn Win.sees_pool(s: Win) -> bool { s.pool.grow + s.pool.flood > 0.004 || s.pool.edge > 0.0 - 40.0 || s.pool.balls.len() > 0 || s.graph > 0.004 }
+
+/// The pictures that changed go to the window.
+fn Win.press_pictures(mut s: Win, mut sh: ui.Window) needs { ui.WindowHost, std.tasks.Tasks } {
+    if s.step == .Home && s.logo == ui.ImageId.none() { s.logo = sh.replace_image(s.logo, pixels_of(LOGO.2), LOGO.0, LOGO.1) }
+    if s.step == .Open && s.white_logo == ui.ImageId.none() {
+        let px: Vec<u8> = []
+        for a in pixels_of(WHITE_LOGO.2) { for _ in 0..4u64 { px.push(a) } }
+        s.white_logo = sh.replace_image(s.white_logo, px, WHITE_LOGO.0, WHITE_LOGO.1)
+    }
+    if s.sees_keys() && s.step != .Tongues && (s.keys_new || s.keys_part.len() > 0) {
+        let (x, y, _, hh) = s.spot()
+        // Whole and moving, it is drawn a little coarser.
+        let moving = s.board.dive > 0.0 || s.board.sunk > 0.0
+        let k = if moving { std.f32.min(s.k, 1.0) } else { s.k }
+        let home = s.step == .Home
+        let w: f32 = if home { s.w - side_wide() } else { s.w }
+        let h: f32 = if home { 196.0 } else { s.h }
+        s.board.w = w; s.board.h = h; s.board.k = k
+        s.board.hx = if s.step == .Home { w * 0.76 } else { x }
+        s.board.hy = y
+        s.board.hs = if s.step == .Home { if s.sel.len() > 1 { 84.0 } else { 112.0 } } else { hh * 2.0 }
+        if s.keys_new || s.keys_k != k || s.keys_picture.px.len() == 0 { s.keys_picture = s.board.paint() } else { let part = s.board.stirred(s.keys_part); s.board.paint_over(mut s.keys_picture, part) }
+        s.keys_k = k
+        s.keys_image = sh.replace_image(s.keys_image, s.keys_picture.px, s.keys_picture.w, s.keys_picture.h)
+        s.keys_new = false
+        s.keys_part.clear()
+    }
+    if s.pool_new && s.sees_pool() {
+        let (x, y, hw, hh) = s.spot()
+        let home = s.step == .Home
+        let w: f32 = if home { s.w - side_wide() } else { s.w }
+        let h: f32 = if home { 196.0 } else { s.h }
+        let l = dictation.art.Liquid { w, h, k: if s.pool.flood > 0.02 { 0.75 } else { std.f32.min(s.k, 1.5) }, time: s.all, x, y, hw, hh, grow: s.pool.grow, flood: s.pool.flood, kick: s.pool.kick, edge: s.pool.edge, cut: s.pool.cut }
+        for b in s.pool.balls { l.balls.push(dictation.art.Ball { x: b.x, y: b.y, r: b.r }) }
+        if s.graph > 0.004 { l.bars = s.bars(); l.gx = x; l.gy = s.line_at(); l.gap = GAP; l.reach = 1.0 - 0.55 * s.graph }
+        let p = l.paint(0.22)
+        s.pool_image = sh.replace_image(s.pool_image, p.px, p.w, p.h)
+        s.pool_new = false
+    }
+}
+
+/// Bars on each side of the middle one, and from one to the next.
+const SIDE_BARS: u64 = 20
+const GAP: f32 = 13.0
+/// Seconds a bar is worth.
+const BAR_S: f32 = 0.05
+
+/// Where the line of the voice is, under the keys.
+fn Win.line_at(s: Win) -> f32 { let (_, y, _, hh) = s.spot(); y + hh + std.f32.min(82.0, s.h * 0.14) }
+fn Win.wave(s: Win, i: u64) -> f32 { if i < s.waves.len() { s.waves[i] } else { 0.0 } }
+/// The voice in bars: it is born in the middle and runs to both ends.
+fn Win.bars(s: Win) -> Vec<f32> {
+    let half: Vec<f32> = []
+    let f = std.f32.clamp(s.wave_at / BAR_S, 0.0, 1.0)
+    for k in 0..SIDE_BARS + 1 {
+        let far = k.to_f32()
+        // The row itself comes from the middle, and goes back there.
+        let there_ = s.graph * (SIDE_BARS.to_f32() + 3.0) - far
+        if there_ <= 0.0 { half.push(-1.0); continue }
+        let v = s.wave(k + 1) + (s.wave(k) - s.wave(k + 1)) * f
+        // While it thinks, a wave runs along it; once the language is known, a stronger one.
+        if s.waits { let d = far - std.f32.fract(s.all * 0.9) * 30.0; v = std.f32.max(v, 0.34 * std.f32.exp(0.0 - d * d / 9.0)) }
+        if s.known >= 0.0 && s.known < 0.9 { let d = far - s.known * 34.0; v += 0.75 * std.f32.exp(0.0 - d * d / 7.0) * (1.0 - s.known) }
+        let end = far / (SIDE_BARS.to_f32() + 1.0)
+        half.push((1.2 + 0.9 * std.f32.sin(s.all * 2.6 + far * 0.7) + 38.0 * std.f32.min(v, 1.0) * (1.0 - end * end)) * std.f32.min(there_ / 3.0, 1.0))
+    }
+    let out: Vec<f32> = []
+    for i in 0..SIDE_BARS { out.push(half[SIDE_BARS - i]) }
+    for h in half { out.push(h) }
+    // No two sides are the same.
+    for i in 0..out.len() { if out[i] > 3.0 { out[i] *= 0.78 + 0.34 * std.f32.fract(i.to_f32() * 0.618) } }
+    out
+}
+fn Win.take_wave(mut s: Win) -> f32 { let v = s.coming[0]; s.coming = s.coming[1..].to_vec(); v }
+fn Win.move_graph(mut s: Win, dt: f32) {
+    let to: f32 = if s.step == .Speak && (s.hears || s.waits) { 1.0 } else { 0.0 }
+    s.graph += (to - s.graph) * std.f32.min(1.0, dt * (if to > 0.0 { 5.0 } else { 9.0 }))
+    if to == 0.0 && s.graph < 0.02 { s.graph = 0.0; s.waves.clear(); s.coming.clear(); s.known = -1.0; return }
+    if s.known >= 0.0 { s.known += dt }
+    s.dropped += dt
+    s.wave_at += dt
+    while s.wave_at >= BAR_S {
+        s.wave_at -= BAR_S
+        // What came late is caught up with.
+        while s.coming.len() > 6 { s.take_wave() }
+        let v = if s.coming.len() > 0 { s.take_wave() } else if s.waves.len() > 0 { s.waves[0] * 0.6 } else { 0.0 }
+        let next: Vec<f32> = [v]
+        for i in 0..std.num.min(s.waves.len(), SIDE_BARS + 1) { next.push(s.waves[i]) }
+        s.waves = next
+        // A loud word lets a drop fall.
+        if v > 0.42 && s.dropped > 0.32 && s.hears {
+            s.dropped = 0.0
+            let side = std.f32.fract(s.all * 7.31) * 2.0 - 1.0
+            s.pool.balls.push(Fly { x: s.w / 2.0 + side * GAP * 6.0, y: s.line_at() + 30.0 * v, r: 5.2, vy: 30.0, g: 900.0 })
+        }
+    }
+}
+
+fn eased(t: f32) -> f32 { let x = std.f32.clamp(t, 0.0, 1.0); x * x * (3.0 - 2.0 * x) }
+fn between(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * std.f32.clamp(t, 0.0, 1.0) }
+
+/// A moment later. Whether something moves, and the next moment should come soon.
+fn Win.beat(mut s: Win, dt: f32) -> bool needs { std.os.Libc, dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
+    s.all += dt
+    let before_ = s.t
+    s.t += dt
+    s.now = std.sys.Clock.wall().ns / 1000000000
+    if s.step != .Home || s.fetch is .Some(_) { s.hears_keys(); s.hears_ears(); s.hears_fetch() }
+    if s.step == .Home {
+        s.forget_going()
+        s.looked += dt
+        if s.looked > 1.0 { s.looked = 0.0; s.copied = 0; s.read_diary()
+            // An app that comes or goes while the page is looked at.
+            s.lent_at += 1
+            if s.room == .Model && s.lent_at % 4 == 0 { s.lent = others() }
+            s.count_packs()
+        }
+    }
+    if s.step == .Open { s.opening(before_) }
+    // The keys on their way to us, and those that fall.
+    let near = false
+    for i in 0..s.board.caps.len() {
+        let c = s.board.caps[i].clone()
+        if c.near > 0.0 && c.near < 1.0 { s.board.caps[i].near = std.f32.min(1.0, c.near + dt / 0.95); near = true }
+        if c.falls > 0.0 && c.falls < 1.7 { s.board.caps[i].falls = c.falls + dt; near = true }
+        if c.near > 0.0 {
+            let to: f32 = match s.step { .Bring => s.got * 0.97, .Ready => 1.0, .Home => 1.0, _ => 0.0 }
+            if c.fill != to && c.code != 0 { let d = std.f32.clamp(to - c.fill, 0.0 - dt * 4.0, dt * 1.4); s.board.caps[i].fill = if std.f32.abs(to - c.fill) < 0.002 { to } else { c.fill + d }; near = true }
+        }
+    }
+    if s.board.board && s.step != .Key && s.step != .Open {
+        s.board.sunk = std.f32.min(1.0, s.board.sunk + dt / 0.62)
+        if s.board.sunk >= 1.0 && !s.board.caps.any({ c => c.falls > 0.0 && c.falls < 1.6 }) { s.board.board = false }
+        near = true
+    }
+    if s.board.dive > 0.0 && s.board.board {
+        s.board_at += dt
+        let u = 1.0 - std.f32.clamp(s.board_at / 1.7, 0.0, 1.0)
+        s.board.dive = u * u * u
+        // They all go down one after the other, like under a hand.
+        for i in 0..s.board.caps.len() {
+            let c = s.board.caps[i].clone()
+            let at = 0.45 + (c.x + 7.5) * 0.026 + (c.z + 3.0) * 0.018
+            if s.board_at >= at && s.board_at - dt < at { s.board.caps[i].speed -= 3.2 }
+        }
+        near = true
+    }
+    let some = s.board.move_on(dt)
+    for k in some { s.keys_part.push(k) }
+    // Wherever keys stand near, they breathe a little: that is only for a voice, or the opening.
+    if near || (s.step == .Open || s.hears) && s.sees_keys() || some.len() > 0 && !s.board.board { s.keys_new = true }
+    s.move_graph(dt)
+    // The liquid.
+    if s.pool.to_grow > 0.0 || s.pool.grow > 0.0 {
+        s.pool.speed += ((s.pool.to_grow - s.pool.grow) * 80.0 - s.pool.speed * 11.0) * dt
+        s.pool.grow = std.f32.max(0.0, s.pool.grow + s.pool.speed * dt)
+        if s.pool.to_grow == 0.0 && s.pool.grow < 0.004 { s.pool.grow = 0.0; s.pool.speed = 0.0 }
+    }
+    s.pool.kick += (s.pool.to_kick - s.pool.kick) * std.f32.min(1.0, dt * 12.0)
+    s.pool.to_kick *= std.f32.exp(0.0 - dt * 7.0)
+    if s.pool.flood != s.pool.to_flood { s.pool.flood += (s.pool.to_flood - s.pool.flood) * std.f32.min(1.0, dt * 4.5); if std.f32.abs(s.pool.flood - s.pool.to_flood) < 0.003 { s.pool.flood = s.pool.to_flood } }
+    let left: Vec<Fly> = []
+    for b in s.pool.balls { if b.g > 0.0 { let n = Fly { x: b.x + b.vx * dt, y: b.y + b.vy * dt, vy: b.vy + b.g * dt, r: b.r - 9.0 * dt, ..b }; if n.r > 0.6 && n.y < s.h + 40.0 { left.push(n) } } else { left.push(b) } }
+    s.pool.balls = left
+    // At home it moves while the keys are pressed, no longer.
+    let flows = s.sees_pool() && (s.step != .Home || s.pool.kick > 0.02 || s.pool.to_kick > 0.02)
+    if flows { s.pool_new = true }
+    near || flows || some.len() > 0 || s.step == .Open || s.hears || s.step == .Bring
+}
+
+/// A key goes down or up on the picture, with its sound.
+fn Win.press_cap(mut s: Win, code: u8, down: bool) needs { dictation.sound.Native } {
+    let at: Option<u64> = .None
+    for i in 0..s.board.caps.len() { if s.board.caps[i].code == code { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    if s.board.caps[i].down == down { return }
+    s.board.caps[i].down = down
+    s.keys_part.push(code)
+    if s.c.sounds && s.step != .Open { s.click(down, s.board.caps[i].w) }
+}
+fn Win.changed(mut s: Win) needs { std.sys.Env, std.sys.Fs } { s.c.save(); s.says.push("again") }

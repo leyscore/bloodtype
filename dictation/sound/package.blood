@@ -1,0 +1,12 @@
+/// `dictation.sound`: the microphone, 16,000 samples a second, and short sounds to play.
+Package {
+    name: "dictation.sound"
+    caps: []
+    ffi: Ffi {
+        symbols: ["dictation_sound_*"]
+        common: Link { include_dirs: ["."] }
+        macos: Link { c_sources: ["mac.m"], c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"], frameworks: ["AudioToolbox", "AVFoundation", "CoreAudio", "Foundation"] }
+        linux: Link { c_sources: ["linux.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"], libs: ["pthread", "dl"] }
+        windows: Link { c_sources: ["win.c"], c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"], libs: ["winmm", "ole32"] }
+    }
+}

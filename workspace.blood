@@ -1,0 +1,6 @@
+/// Bloodtype, a dictation app.
+/// `pkg/` is copied from Blood 0.0.23 and changed in places (MIT, see `pkg/LICENSE-BLOOD`); `dictation/` is the app.
+Workspace {
+    members: ["pkg/**", "dictation/**"]
+    toolchain: "0.0.23"
+}

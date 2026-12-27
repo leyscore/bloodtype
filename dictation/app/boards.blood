@@ -1,0 +1,223 @@
+/// The keyboard that is drawn: the keys of each system, the letters of each language, and which keys can be held to speak.
+namespace dictation.app
+
+@derive(Copy, Eq)
+pub enum System { Windows, Mac, Linux }
+pub fn system_here() -> System { match std.os.target() { .MacOs => .Mac, .Windows => .Windows, _ => .Linux } }
+/// The one that was chosen, or this one.
+pub fn Choices.system(c: Choices) -> System { match c.board { "windows" => .Windows, "mac" => .Mac, "linux" => .Linux, _ => system_here() } }
+fn System.code(s: System) -> str { match s { .Windows => "windows", .Mac => "mac", .Linux => "linux" } }
+
+const L_CTRL: u8 = 224
+const L_SHIFT: u8 = 225
+const L_ALT: u8 = 226
+const L_META: u8 = 227
+const R_CTRL: u8 = 228
+const R_SHIFT: u8 = 229
+const R_ALT: u8 = 230
+const R_META: u8 = 231
+const FN: u8 = 255
+const SPACE: u8 = 44
+const MENU: u8 = 101
+
+/// The rows from the top, each key with its width.
+pub fn System.rows(s: System) -> Vec<Vec<(u8, f32)>> {
+    let f: Vec<(u8, f32)> = [(41, 1.0)]
+    for i in 0..12u8 { f.push((58 + i, 1.0)) }
+    let digits_: Vec<(u8, f32)> = []
+    for k in [53u8, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46] { digits_.push((k, 1.0)) }
+    digits_.push((42, 2.0))
+    let top: Vec<(u8, f32)> = [(43, 1.5)]
+    for k in [20u8, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48] { top.push((k, 1.0)) }
+    top.push((49, 1.5))
+    let home: Vec<(u8, f32)> = [(57, 1.8)]
+    for k in [4u8, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52] { home.push((k, 1.0)) }
+    home.push((40, 2.2))
+    let low: Vec<(u8, f32)> = [(L_SHIFT, 2.3)]
+    for k in [29u8, 27, 6, 25, 5, 17, 16, 54, 55, 56] { low.push((k, 1.0)) }
+    low.push((R_SHIFT, 2.7))
+    let last: Vec<(u8, f32)> = if s == .Mac {
+        [(FN, 1.1), (L_CTRL, 1.2), (L_ALT, 1.2), (L_META, 1.5), (SPACE, 5.8), (R_META, 1.5), (R_ALT, 1.2), (R_CTRL, 1.5)]
+    } else {
+        [(L_CTRL, 1.5), (L_META, 1.25), (L_ALT, 1.25), (SPACE, 6.25), (R_ALT, 1.5), (MENU, 1.25), (R_CTRL, 2.0)]
+    }
+    [move f, move digits_, move top, move home, move low, move last]
+}
+
+/// The keys that write, in the order of `Letters.signs`.
+const SIGNS: [u8; 47] = [53, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 20, 26, 8, 21, 23, 28, 24, 12, 18, 19, 47, 48, 49, 4, 22, 7, 9, 10, 11, 13, 14, 15, 51, 52, 29, 27, 6, 25, 5, 17, 16, 54, 55, 56]
+
+/// A language, its name, what its keys write, then Esc, Tab, Caps lock, Enter, Shift, Space, Menu, and Ctrl.
+const LETTERS: str = "fr|Français|²1234567890)=AZERTYUIOP^$*QSDFGHJKLMùWXCVBN,;:!|Échap Tab Verr.maj Entrée Maj Espace Menu Ctrl
+en|English|`1234567890-=QWERTYUIOP[]\\ASDFGHJKL;'ZXCVBNM,./|Esc Tab Caps_lock Enter Shift Space Menu Ctrl
+ru|Русский|Ё1234567890-=ЙЦУКЕНГШЩЗХЪ\\ФЫВАПРОЛДЖЭЯЧСМИТЬБЮ.|Esc Tab Caps_Lock Enter Shift Пробел Меню Ctrl
+uk|Українська|'1234567890-=ЙЦУКЕНГШЩЗХЇҐФІВАПРОЛДЖЄЯЧСМИТЬБЮ.|Esc Tab Caps_Lock Enter Shift Пробіл Меню Ctrl
+de|Deutsch|^1234567890ß´QWERTZUIOPÜ+#ASDFGHJKLÖÄYXCVBNM,.-|Esc Tab Feststell Eingabe Umschalt Leertaste Menü Strg
+es|Español|º1234567890'¡QWERTYUIOP`+ÇASDFGHJKLÑ´ZXCVBNM,.-|Esc Tab Bloq_Mayús Intro Mayús Espacio Menú Ctrl
+it|Italiano|\\1234567890'ìQWERTYUIOPè+ùASDFGHJKLòàZXCVBNM,.-|Esc Tab Bloc_Maiusc Invio Maiusc Spazio Menu Ctrl
+pt|Português|'1234567890-=QWERTYUIOP´[]ASDFGHJKLÇ~ZXCVBNM,.;|Esc Tab Caps_Lock Enter Shift Espaço Menu Ctrl
+pl|Polski|`1234567890-=QWERTYUIOP[]\\ASDFGHJKL;'ZXCVBNM,./|Esc Tab Caps_Lock Enter Shift Spacja Menu Ctrl
+nl|Nederlands|`1234567890-=QWERTYUIOP[]\\ASDFGHJKL;'ZXCVBNM,./|Esc Tab Caps_Lock Enter Shift Spatie Menu Ctrl
+tr|Türkçe|\"1234567890*-QWERTYUIOPĞÜ,ASDFGHJKLŞİZXCVBNMÖÇ.|Esc Tab Caps_Lock Enter Shift Boşluk Menü Ctrl
+el|Ελληνικά|`1234567890-=;ςΕΡΤΥΘΙΟΠ[]\\ΑΣΔΦΓΗΞΚΛ΄'ΖΧΨΩΒΝΜ,./|Esc Tab Caps_Lock Enter Shift Διάστημα Μενού Ctrl
+ar|العربية|ذ1234567890-=ضصثقفغعهخحجد\\شسيبلاتنمكطئءؤرىىةوزظ|Esc Tab Caps_Lock Enter Shift مسافة قائمة Ctrl
+he|עברית|;1234567890-=/'קראטוןםפ][\\שדגכעיחלךף,זסבהנמצתץ.|Esc Tab Caps_Lock Enter Shift רווח תפריט Ctrl"
+
+pub struct Letters { pub code: str = "", pub name: str = "", signs: Vec<str> = [], names: Vec<str> = [] }
+
+pub fn all_letters() -> Vec<Letters> {
+    let out: Vec<Letters> = []
+    for l in LETTERS.split("\n") {
+        let p: Vec<str> = []
+        for x in l.split("|") { p.push(x.clone()) }
+        if p.len() != 4 { continue }
+        let one = Letters { code: p[0].clone(), name: p[1].clone() }
+        let i: u64 = 0
+        while i < p[2].len() { let n = std.text.decode_char(p[2], i).len; one.signs.push(p[2][i..i + n].clone()); i += n }
+        for x in p[3].split(" ") { one.names.push(x.replace("_", " ")) }
+        out.push(move one)
+    }
+    out
+}
+/// Those of a language, or English ones.
+pub fn letters_of(tongue: str) -> Letters {
+    let all = all_letters()
+    let small = std.text.lower(tongue)
+    for l in all { if small.starts_with(l.code) { return l.clone() } }
+    all[1].clone()
+}
+
+/// What is written on a key.
+pub fn Letters.on(l: Letters, s: System, key: u8) -> str {
+    if key >= 58 && key <= 69 { return "F${key - 57}" }
+    for i in 0..SIGNS.len() { if SIGNS[i] == key { return if i < l.signs.len() { l.signs[i].clone() } else { "" } } }
+    let mac = s == .Mac
+    match key {
+        41 => if mac { "esc" } else { l.names[0].clone() }
+        43 => if mac { "⇥" } else { l.names[1].clone() }
+        57 => if mac { "⇪" } else { l.names[2].clone() }
+        40 => if mac { "⏎" } else { l.names[3].clone() }
+        42 => if mac { "⌫" } else { "←" }
+        L_SHIFT => if mac { "⇧" } else { l.names[4].clone() }
+        R_SHIFT => if mac { "⇧" } else { l.names[4].clone() }
+        SPACE => l.names[5].clone()
+        MENU => l.names[6].clone()
+        L_CTRL => if mac { "⌃" } else { l.names[7].clone() }
+        R_CTRL => if mac { "⌃" } else { l.names[7].clone() }
+        L_ALT => if mac { "⌥" } else { "Alt" }
+        R_ALT => if mac { "⌥" } else if l.code == "en" { "Alt" } else { "Alt Gr" }
+        L_META => match s { .Mac => "⌘", .Windows => "Win", .Linux => "Super" }
+        R_META => match s { .Mac => "⌘", .Windows => "Win", .Linux => "Super" }
+        FN => "fn"
+        _ => ""
+    }
+}
+/// Its name in a sentence; `alone`: with its side, since the other one does something else.
+pub fn Letters.name_of(l: Letters, s: System, key: u8, alone: bool, ours: Ours) -> str {
+    let mac = s == .Mac
+    let word = match key {
+        L_CTRL => if mac { "Contrôle" } else { l.names[7].clone() }
+        R_CTRL => if mac { "Contrôle" } else { l.names[7].clone() }
+        L_ALT => if mac { "Option" } else { "Alt" }
+        R_ALT => if mac { "Option" } else { return l.on(s, key) }
+        L_META => if mac { ours.say("Commande", "Command") } else { l.on(s, key) }
+        R_META => if mac { ours.say("Commande", "Command") } else { l.on(s, key) }
+        L_SHIFT => l.names[4].clone()
+        R_SHIFT => l.names[4].clone()
+        FN => "Fn"
+        _ => return l.on(s, key)
+    }
+    if word == "Contrôle" && ours == .English { word = "Control" }
+    if !alone { return word }
+    if key < 228 { ours.say("$word gauche", "Left $word") } else { ours.say("$word droite", "Right $word") }
+}
+/// The keys as they are said: "Ctrl droite", "Ctrl + Alt".
+pub fn Letters.say(l: Letters, s: System, keys: [u8], ours: Ours) -> str {
+    let out = ""
+    for k in keys { if out.len() > 0 { out.push(" + ") }; out.push(l.name_of(s, k, keys.len() == 1 && k != FN, ours)) }
+    out
+}
+
+@derive(Copy, Eq)
+enum Kind { None, Ctrl, Shift, Alt, Meta, Fn }
+fn kind(key: u8) -> Kind {
+    match key { L_CTRL => .Ctrl, R_CTRL => .Ctrl, L_SHIFT => .Shift, R_SHIFT => .Shift, L_ALT => .Alt, R_ALT => .Alt, L_META => .Meta, R_META => .Meta, FN => .Fn, _ => .None }
+}
+fn is_f(key: u8) -> bool { key >= 58 && key <= 69 }
+
+/// What a choice is worth: good, waiting for another key, or refused, and why.
+@derive(Eq)
+pub enum Worth { Good, More, No(str) }
+
+pub fn System.worth(s: System, keys: [u8], ours: Ours) -> Worth {
+    if keys.len() == 0 { return .More }
+    let a = keys[0]
+    if keys.len() == 1 {
+        if is_f(a) || a == R_CTRL || a == R_ALT || a == FN || s == .Mac && a == R_META { return .Good }
+        if kind(a) != .None { return .More }
+        return .No(ours.say("Seule, celle-ci sert déjà. Prends une touche marquée en rouge.", "This key is already in use. Pick one marked in red."))
+    }
+    let b = keys[1]
+    let (m, o) = if kind(a) != .None { (kind(a), b) } else { (kind(b), a) }
+    if m == .None { return .No(if s == .Mac { ours.say("Il faut au moins Contrôle, Option, Commande ou Maj dans une paire.", "A pair needs Control, Option, Command or Shift.") } else { ours.say("Il faut au moins Ctrl, Alt, Maj ou Win dans une paire.", "A pair needs Ctrl, Alt, Shift or Win.") }) }
+    if kind(o) != .None {
+        if kind(o) == m { return .No(ours.say("Prends deux touches différentes.", "Pick two different keys.")) }
+        if s != .Mac && (m == .Shift || kind(o) == .Shift) && m != .Meta && kind(o) != .Meta { return .No(ours.say("L'ordinateur s'en sert pour changer de clavier.", "Your computer uses it to switch keyboards.")) }
+        return .Good
+    }
+    if o == SPACE {
+        return match m {
+            .Shift => .No(ours.say("Cette paire écrit une espace.", "These keys type a space."))
+            .Ctrl => if s == .Mac { .No(ours.say("Le Mac s'en sert pour changer de clavier.", "Your Mac uses it to switch keyboards.")) } else { .Good }
+            .Alt => if s == .Mac { .Good } else { .No(ours.say("L'ordinateur se sert déjà de cette paire.", "Your computer already uses these keys.")) }
+            _ => .No(ours.say("L'ordinateur se sert déjà de cette paire.", "Your computer already uses these keys."))
+        }
+    }
+    if is_f(o) {
+        if m == .Alt && o == 61 && s != .Mac { return .No(ours.say("Cette paire ferme les fenêtres.", "These keys close windows.")) }
+        return .Good
+    }
+    .No(ours.say("Cette paire sert déjà à écrire ou à un raccourci.", "These keys already type something or are a shortcut."))
+}
+
+/// The keyboard to draw, without what is written on it.
+pub fn System.caps(s: System) -> Vec<dictation.art.Cap> {
+    let out: Vec<dictation.art.Cap> = []
+    let y: u64 = 0
+    for r in s.rows() {
+        let x: f32 = 0.0 - 7.5
+        for i in 0..r.len() {
+            let (code, w) = r[i]
+            if y == 0 && i > 0 && (i - 1) % 4 == 0 { x += 2.0 / 3.0 }
+            out.push(dictation.art.Cap { code, w, wide: w, x: x + w / 2.0, y: [0.07f32, 0.07, 0.04, 0.02, 0.02, 0.02][y], z: (if y > 0 { y.to_f32() - 2.42 } else { 0.0f32 - 2.72 }) + 0.02, tilt: [0.10f32, 0.09, 0.05, 0.0, 0.0 - 0.035, 0.0 - 0.035][y] })
+            x += w
+        }
+        y += 1
+    }
+    out
+}
+
+test "every keyboard is whole" {
+    for s in [System.Windows, System.Mac, System.Linux] {
+        for r in s.rows()[1..] { let w: f32 = 0.0; for k in r { w += k.1 }; assert std.f32.abs(w - 15.0) < 0.001 }
+        for l in all_letters() { assert l.signs.len() == 47; assert l.names.len() == 8; for c in s.caps() { assert l.on(s, c.code).len() > 0 } }
+    }
+    assert all_letters().len() == 14
+    assert letters_of("fr-FR").on(.Windows, 20) == "A"
+    assert letters_of("de").on(.Linux, R_CTRL) == "Strg"
+    assert letters_of("ja").code == "en"
+    assert letters_of("fr").say(.Windows, [R_CTRL], .French) == "Ctrl droite"
+    assert letters_of("fr").say(.Mac, [R_ALT], .English) == "Right Option"
+}
+test "keys that already serve are refused" {
+    assert System.Windows.worth([R_CTRL], .French) == .Good
+    assert System.Windows.worth([L_CTRL], .French) == .More
+    assert System.Windows.worth([4], .French) is .No(_)
+    assert System.Windows.worth([L_ALT, 61], .French) is .No(_)
+    assert System.Windows.worth([L_CTRL, L_META], .French) == .Good
+    assert System.Windows.worth([L_SHIFT, L_ALT], .French) is .No(_)
+    assert System.Mac.worth([FN], .French) == .Good
+    assert System.Mac.worth([L_META, SPACE], .French) is .No(_)
+    assert System.Mac.worth([L_ALT, SPACE], .French) == .Good
+    assert System.Linux.worth([L_CTRL, R_CTRL], .French) is .No(_)
+}

@@ -1,0 +1,207 @@
+/// The one that hears: a thread with the microphone, asked and answering by messages, and the models in a process of their own
+/// (`engine.blood`), which is there only for as long as they serve. When it leaves, the system takes back all of their memory.
+namespace dictation.app
+
+pub enum Ask {
+    /// Somebody speaks: in which language, by which microphone, with which files.
+    Begin { language: str, model: str, microphone: str, have: Vec<str>, shows: bool, hush: bool }
+    End
+    /// Forget it.
+    Drop
+    /// Write once more what was said last, with another language.
+    Again { language: str, model: str, have: Vec<str> }
+    /// Types it in what is in front, when it is still this. Here, so that what floats goes on moving meanwhile.
+    Write(str, u64)
+    Leave
+}
+
+pub enum Told {
+    /// All the words that can be shown.
+    Words(str)
+    /// How loud it is, from 0 to 1, twenty times a second.
+    Level(f32)
+    /// The language that is spoken, as soon as it is known.
+    Language(str)
+    /// All was heard: the words, and the language they are in.
+    Done { words: str, language: str }
+    /// Another language is spoken, whose pack is not here.
+    Foreign(str)
+    Trouble(Trouble)
+    /// The words are written, or why not.
+    Wrote(Option<dictation.reach.Refused>)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble { NoMicrophone, NotAllowed, NoPack }
+
+pub linear struct Ears { pub told: std.sync.Channel<Told>, asks: std.sync.Channel<Ask>, to: std.sync.Sink<Ask>, thread: std.sys.Thread<()> }
+
+/// How long the models stay once nobody speaks.
+const RESTS_NS: u64 = 90000000000
+/// The same while a pack comes for what was said last: it is still to be written.
+const WAITS_NS: u64 = 900000000000
+
+linear struct Inside { asks: std.sync.Receiver<Ask>, told: std.sync.Sink<Told>, tape: Tape }
+
+pub fn open_ears() -> Option<Ears> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, dictation.reach.Native, dictation.sound.Native } {
+    let asks = std.sync.Channel.unbounded<Ask>()
+    let told = std.sync.Channel.unbounded<Told>()
+    let hear = asks.with_receiver { r => r.share() }
+    match std.sys.Thread.spawn(Inside { asks: move hear, told: told.sink(), tape: tape() }, std.sys.Thread.Options { name: .Some("hearing") }, live) {
+        .Ok(thread) => { let to = asks.sink(); .Some(Ears { told: move told, asks: move asks, to: move to, thread: move thread }) }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Inside { asks: a, told: t, .. } = move arg
+            a.release(); t.release(); asks.release(); told.release()
+            .None
+        }
+    }
+}
+pub fn Ears.ask(e: Ears, move a: Ask) { let _ = e.to.send(move a) }
+pub fn Ears.close(move e: Ears) {
+    let Ears { told, asks, to, thread } = move e
+    let _ = to.send(.Leave)
+    thread.join()
+    to.release()
+    told.release()
+    asks.release()
+}
+
+fn live(move i: Inside) needs { std.sys.Process, std.sys.Clock, std.os.Libc, dictation.reach.Native, dictation.sound.Native } {
+    let Inside { asks, told, tape } = move i
+    let e = Engine { child: .None, rest: [], owed: 0, foreign: false }
+    loop {
+        // While something is computed, what it says comes first, and what is asked is looked at in between.
+        if e.owed > 0 { e.hears(told, 5000000) }
+        let a = match move asks.recv_timeout(if e.owed > 0 { 0 } else if e.foreign { WAITS_NS } else { RESTS_NS }) {
+            .Ok(a) => a
+            .Err(.Timeout) => { if e.owed == 0 { e.rests() }; continue }
+            .Err(_) => break
+        }
+        match move a {
+            .Begin { language, model, microphone, have, shows, hush } => {
+                // The microphone first: what is said while the models are read is not lost.
+                if tape.open(microphone) is .Some(why) { let _ = told.send(.Trouble(if why == .NotAllowed { .NotAllowed } else { .NoMicrophone })); continue }
+                if hush { dictation.sound.hush(true) }
+                e.foreign = false
+                e.asks(.Begin, asked(language, model, have, shows))
+                let stays = e.listens(mut tape, asks, told)
+                tape.close()
+                if hush { dictation.sound.hush(false) }
+                if !stays { break }
+            }
+            .Again { language, model, have } => { e.foreign = false; e.asks(.Again, asked(language, model, have, true)) }
+            .Drop => e.says(.Drop, [])
+            .Write(text, place) => { let _ = told.send(.Wrote(dictation.reach.write(text, place))) }
+            .Leave => break
+            .End => {}
+        }
+    }
+    e.rests()
+    let Engine { child, .. } = move e
+    match move child { .Some(c) => c.abort(), .None => {} }
+    dictation.sound.settled()
+    asks.release()
+    told.release()
+}
+
+/// The process with the models, if it is there.
+linear struct Engine {
+    child: Option<std.sys.IoChild>
+    /// What it said that is not whole yet.
+    rest: Vec<u8>
+    /// How many voices it still has to be done with. What it says meanwhile is of the first of them.
+    owed: u64
+    foreign: bool
+}
+
+/// It is asked for a voice, and started if it is not there.
+fn Engine.asks(mut e: Engine, kind: Note, what: str) needs { std.sys.Process, std.os.Libc } {
+    if e.child is .None {
+        let self_ = std.os.self_path() catch { _ => return }
+        let c = std.sys.command(self_)
+        c.args = ["--hears"]
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) catch { _ => return }
+        e.has(move child)
+        e.owed = 0
+    }
+    e.owed += 1
+    e.says(kind, std.bytes.of_str(what))
+}
+fn Engine.says(mut e: Engine, kind: Note, what: [u8]) needs { std.sys.Process } {
+    let c = match move std.mem.replace(mut e.child, .None) { .Some(c) => move c, .None => return }
+    c.write_all(note(kind, what)) catch { _ => {} }
+    e.has(move c)
+}
+fn Engine.has(mut e: Engine, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let none = std.mem.replace(mut e.child, .Some(move c))
+    match move none { .Some(c) => c.abort(), .None => {} }
+}
+
+/// Nobody speaks any more: the models leave with their process.
+fn Engine.rests(mut e: Engine) needs { std.sys.Process, dictation.reach.Native } {
+    match move std.mem.replace(mut e.child, .None) { .Some(c) => { c.abort(); dictation.reach.give_back() }, .None => {} }
+    e.rest = []
+    e.owed = 0
+    e.foreign = false
+}
+
+/// What it says is told, waiting for it at most `ns`.
+fn Engine.hears(mut e: Engine, told: std.sync.Sink<Told>, ns: u64) needs { std.sys.Process, dictation.reach.Native } {
+    let some = std.bytes.Bytes.new()
+    let gone = false
+    match move std.mem.replace(mut e.child, .None) {
+        .Some(c) => {
+            match try c.read_stdout_within(mut some, ns) { .Ok(n) => gone = n == 0, .Err(why) => gone = why.kind != .TimedOut }
+            e.has(move c)
+        }
+        .None => gone = true
+    }
+    for b in some.view_of() { e.rest.push(b) }
+    while next_note(mut e.rest) is .Some(n) {
+        let (kind, what) = n
+        if kind == .Rests { if e.owed > 0 { e.owed -= 1 }; continue }
+        if e.owed != 1 { continue }
+        let text = std.text.from_utf8_lossy(what)
+        match kind {
+            .Words => { let _ = told.send(.Words(text)) }
+            .Language => { let _ = told.send(.Language(text)) }
+            .Foreign => { e.foreign = true; let _ = told.send(.Foreign(text)) }
+            .NoPack => { let _ = told.send(.Trouble(.NoPack)) }
+            .Done => { let i = text.find("\n") catch { _ => 0 }; let _ = told.send(.Done { words: text[i + 1..].clone(), language: text[..i].clone() }) }
+            _ => {}
+        }
+    }
+    // It should not happen: nothing more comes from it, and the next voice has a new one.
+    if gone && e.owed > 0 { e.rests(); let _ = told.send(.Done { words: "", language: "" }) }
+}
+
+/// While the keys are held. False: the app leaves.
+fn Engine.listens(mut e: Engine, mut tape: Tape, asks: std.sync.Receiver<Ask>, told: std.sync.Sink<Told>) -> bool needs { std.sys.Process, std.sys.Clock, dictation.reach.Native, dictation.sound.Native } {
+    let ending = false
+    loop {
+        while asks.try_recv() is .Ok(a) {
+            match move a {
+                .End => ending = true
+                .Drop => { e.says(.Drop, []); return true }
+                .Leave => return false
+                _ => {}
+            }
+        }
+        // The last word is still in the air as the key goes up.
+        let x = tape.read(if ending { 3200 } else { 1600 }, 250)
+        if x.len() > 0 {
+            let from: u64 = 0
+            while from < x.len() { let to = std.num.min(from + 800, x.len()); let _ = told.send(.Level(loudness(x[from..to]))); from = to }
+            e.says(.Sound, bytes_of(x))
+        }
+        if ending { e.says(.End, []); return true }
+        if e.owed > 0 { e.hears(told, 1000) }
+    }
+}
+
+fn loudness(x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for s in x { sum += s * s }
+    if x.len() == 0 { 0.0 } else { std.f32.clamp(std.f32.sqrt(sum / x.len().to_f32()) * 9.0, 0.0, 1.0) }
+}

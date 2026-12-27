@@ -1,0 +1,562 @@
+/// The first launch: a drop becomes a key and uncovers the keyboard; one takes a key, holds it and speaks; the language is
+/// known, and its pack alone is fetched while the key fills.
+namespace dictation.app
+
+fn Win.ask_keys(mut s: Win) { s.say("Choisis ta touche", "Choose your key", "Une seule, ou deux ensemble. Appuie dessus sur ton clavier, ou clique.", "One key, or two together. Press on your keyboard, or click.") }
+
+fn Win.open_first(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    s.says.push("quiet")
+    dictation.reach.hold([])
+    s.sel = []
+    s.enter(.Open)
+    s.build_board()
+    s.board.board = false
+    let last = s.board.caps.len() - 1
+    for i in 0..s.board.caps.len() { s.board.caps[i].hidden = i != last }
+    s.prepare()
+}
+/// What tells languages comes first, while the key is chosen: 6 MB that everybody needs.
+fn Win.prepare(mut s: Win) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    s.lent = others()
+    s.basics = missing("", there()).len() == 0
+    if s.basics || s.fetch is .Some(_) { return }
+    s.fetching = ""
+    s.fetch_failed = false
+    s.start_fetch("")
+}
+fn Win.start_fetch(mut s: Win, code: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    s.got = 0.0
+    s.fetching = code.clone()
+    s.bringing = ""
+    let old = std.mem.replace(mut s.fetch, fetch(code))
+    match move old { .Some(f) => f.end(), .None => {} }
+    s.fetch_failed = s.fetch is .None
+}
+
+/// The film of the opening, `was` seconds a moment ago.
+fn Win.opening(mut s: Win, was: f32) needs { dictation.reach.Native, dictation.sound.Native } {
+    let (x, y, _, hh) = s.spot()
+    let t = s.t
+    let last = s.board.caps.len() - 1
+    // What is heard starts with what is seen.
+    let at: [f32; 4] = [0.50, 1.53, 2.77, 4.90]
+    for i in 0..4u64 { if was < at[i] && t >= at[i] { s.cue(i) } }
+    if t < 0.35 { return }
+    if t < 1.2 {
+        let u = (t - 0.35) / 0.85
+        let e = eased(u)
+        s.pool.edge = between(0.0 - 26.0, 0.0 - 2.0, u * 1.6)
+        s.pool.balls = [Fly { x, y: between(0.0 - 30.0, 50.0, e * e), r: between(8.0, 25.0, e) }, Fly { x, y: between(0.0 - 34.0, 22.0, e * e), r: between(8.0, 13.0, e) }]
+    } else if t < 1.53 {
+        let u = (t - 1.2) / 0.33
+        s.pool.edge = between(0.0 - 2.0, 0.0 - 46.0, u)
+        let (d, long) = (between(50.0, y, u * u), std.f32.min(50.0 * u + 14.0, 47.0))
+        s.pool.balls = [Fly { x, y: d, r: 25.0 }, Fly { x, y: d - long * 0.55, r: 18.0 }, Fly { x, y: d - long, r: 10.5 }]
+    }
+    if was < 1.53 && t >= 1.53 {
+        s.pool.edge = 0.0 - 9999.0
+        s.pool.balls = splash(x, y + 10.0, 9, 520.0, 1700.0)
+        s.pool.to_grow = 1.0; s.pool.grow = 0.12; s.pool.speed = 6.0; s.pool.to_kick = 1.0
+    }
+    if was < 1.73 && t >= 1.73 { s.board.caps[last].hidden = false; s.board.caps[last].near = 1.0 }
+    if t >= 1.73 && t < 2.6 { let u = std.f32.min((t - 1.73) / 0.62, 1.0); s.board.zoom = if u < 0.6 { let q = 1.0 - u / 0.6; between(0.45, 1.06, 1.0 - q * q * q) } else { between(1.06, 1.0, eased((u - 0.6) / 0.4)) } }
+    if was < 2.77 && t >= 2.77 { s.press_cap(0, true); s.pool.to_kick = 1.4 }
+    if was < 2.89 && t >= 2.89 { s.pool.to_flood = 1.0 }
+    if was < 3.06 && t >= 3.06 { s.press_cap(0, false) }
+    if was < 3.14 && t >= 3.14 { s.say("Parle, ça s'écrit", "Speak, and it's written", "Dans toutes tes apps, sans internet.", "In every app, offline.") }
+    if was < 4.9 && t >= 4.9 { s.press_cap(0, true) }
+    if t >= 4.99 && t < 5.25 { let u = (t - 4.99) / 0.26; s.board.zoom = 1.0 - 0.6 * u * u }
+    if was < 5.25 && t >= 5.25 {
+        s.board.zoom = 1.0
+        s.show_board()
+        s.pool.over = true
+        s.pool.to_grow = 0.0
+    }
+    if t >= 5.25 {
+        let u = std.f32.min((t - 5.25) / 1.2, 1.0)
+        s.pool.cut = between(0.0 - 60.0, s.h + 230.0, if u < 0.5 { 2.0 * u * u } else { 1.0 - 2.0 * (1.0 - u) * (1.0 - u) })
+        if s.shown.len() == 0 && s.n < 2 && s.pool.cut > s.h * 0.26 { s.ask_keys() }
+        if u >= 1.0 { s.to_keys() }
+    }
+}
+fn splash(x: f32, y: f32, n: u64, f: f32, g: f32) -> Vec<Fly> {
+    let out: Vec<Fly> = []
+    for i in 0..n {
+        let a = 0.0 - 3.1415927 * (0.12 + 0.76 * (i.to_f32() + 0.5) / n.to_f32()) + (std.f32.fract(i.to_f32() * 0.618) - 0.5) * 0.25
+        let v = f * (0.6 + std.f32.fract(i.to_f32() * 0.387 + 0.2) * 0.7)
+        out.push(Fly { x, y, r: 4.0 + std.f32.fract(i.to_f32() * 0.71 + 0.4) * 7.0, vx: std.f32.cos(a) * v, vy: std.f32.sin(a) * v, g })
+    }
+    out
+}
+/// The whole keyboard, from afar, and we come closer.
+fn Win.show_board(mut s: Win) {
+    for i in 0..s.board.caps.len() {
+        let c = s.board.caps[i].code
+        s.board.caps[i].hidden = c == 0
+        s.board.caps[i].near = 0.0; s.board.caps[i].falls = 0.0; s.board.caps[i].fill = 0.0; s.board.caps[i].down = false; s.board.caps[i].lift = 0.0; s.board.caps[i].speed = 0.0
+    }
+    s.board.board = true
+    s.board.sunk = 0.0
+    s.board.dive = 1.0
+    s.board_at = 0.0
+    s.keys_new = true
+}
+/// The keyboard is there and waits.
+fn Win.to_keys(mut s: Win) needs { dictation.reach.Native } {
+    let from = s.step
+    if from == .Key { return }
+    s.enter(.Key)
+    s.pool = Pool {}
+    s.hears = false
+    s.down.clear()
+    dictation.reach.hold([])
+    if from != .Open || !s.board.board { s.build_board(); s.show_board() }
+    if from != .Open || s.n < 2 { s.ask_keys() }
+    let sel = s.sel.clone()
+    s.shine()
+    if sel.len() > 0 { s.choose(sel) }
+}
+
+fn Win.choose(mut s: Win, keys: Vec<u8>) {
+    let w = s.c.system().worth(keys, s.ours)
+    s.shown = keys.clone()
+    s.sel = if w is .No(_) { [] } else { keys }
+    if s.shown.len() == 0 { s.shine(); s.ask_keys(); return }
+    s.sub = match w {
+        .No(why) => why.clone()
+        .More => s.ours.say("Ajoute une deuxième touche, parmi les rouges.", "Add a second key, among the red ones.")
+        .Good => if s.sel.len() > 1 { s.ours.say("Tu les tiendras ensemble pour parler, dans n'importe quelle app.", "Hold them together to speak, in any app.") } else { s.ours.say("Tu la tiendras pour parler. Tu peux en ajouter une deuxième.", "Hold it to speak. You can add a second key.") }
+    }
+    s.worth = w
+    s.shine()
+}
+/// A click on a key of the drawing.
+fn Win.clicked(mut s: Win, code: u8) {
+    if s.sel.contains(code) { let left: Vec<u8> = []; for k in s.sel { if k != code { left.push(k) } }; s.choose(left); return }
+    if s.sel.len() == 1 && s.c.system().worth([s.sel[0], code], s.ours) == .Good { s.choose([s.sel[0], code]); return }
+    s.choose([code])
+}
+
+/// The keys are taken: they come near, the others fall.
+fn Win.take(mut s: Win) needs { std.sys.Process, std.os.Libc, dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
+    if s.step != .Key || s.c.system().worth(s.sel, s.ours) != .Good { return }
+    if s.back { s.c.keys = s.sel.clone(); s.changed(); s.says.push("loud"); s.go_home(); return }
+    s.bring_near(false)
+    s.to_voice()
+}
+/// `there`: at once.
+fn Win.bring_near(mut s: Win, there_: bool) needs { dictation.reach.Native } {
+    for i in 0..s.board.caps.len() {
+        let code = s.board.caps[i].code
+        s.board.caps[i].chosen = false
+        s.board.caps[i].down = false
+        if s.sel.contains(code) {
+            s.write_cap(i, 190.0 * std.f32.min(s.k, 1.5))
+            s.board.caps[i].hidden = false
+            s.board.caps[i].falls = 0.0
+            s.board.caps[i].near = if there_ { 1.0 } else { 0.001 }
+            if there_ { s.board.caps[i].lift = 0.0; s.board.caps[i].speed = 0.0 }
+        } else {
+            s.board.caps[i].near = 0.0
+            let r = std.f32.fract(i.to_f32() * 0.618034)
+            s.board.caps[i].falls = 0.001 + 0.0 * r
+            s.board.caps[i].spin = r - 0.5
+            if there_ { s.board.caps[i].hidden = true }
+        }
+    }
+    if there_ { s.board.board = false; s.board.sunk = 1.0 }
+    s.keys_new = true
+}
+fn Win.to_voice(mut s: Win) needs { dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc } {
+    s.enter(.Speak)
+    s.pool.to_flood = 0.0
+    s.pool.to_grow = 0.0
+    s.hears = false
+    s.waits = false
+    s.phrase = ""
+    s.foreign = ""
+    s.hold = dictation.reach.Hold {}
+    dictation.reach.hold(s.sel)
+    if s.ears is .None { let none = std.mem.replace(mut s.ears, open_ears()); match move none { .Some(e) => e.close(), .None => {} } }
+    s.keys_new = true
+    s.ask_voice()
+}
+fn Win.ask_voice(mut s: Win) {
+    if s.sel.len() > 1 { s.say("Tiens-les et dis une phrase", "Hold them and say something", "Parle dans ta langue, elle sera reconnue toute seule.", "Speak your language, it's detected automatically.") } else { s.say("Tiens-la et dis une phrase", "Hold it and say something", "Parle dans ta langue, elle sera reconnue toute seule.", "Speak your language, it's detected automatically.") }
+}
+
+/// The keys, held for real or with the pointer.
+fn Win.held(mut s: Win, what: dictation.reach.Happened, at: u64) needs { dictation.sound.Native, std.sys.Env, std.sys.Fs } {
+    if what == .Down || what == .Up { for k in s.sel.clone() { s.press_cap(k, what == .Down) } }
+    if s.step != .Speak || s.waits { return }
+    if !s.basics && !s.hears {
+        if what == .Down { s.sub = if s.fetch_failed { s.ours.say("Pas d'internet pour reconnaître ta langue. Choisis-la, ou réessaie.", "No internet to detect your language. Choose it, or try again.") } else { s.ours.say("Une seconde, je me prépare à t'écouter.", "One second, getting ready to listen.") } }
+        return
+    }
+    match s.hold.heard(what, at) {
+        .Start => {
+            s.hears = true
+            s.foreign = ""
+            s.heard_in = ""
+            s.known = -1.0
+            s.waves.clear()
+            s.coming.clear()
+            if s.ears is .Some(e) { e.ask(.Begin { language: s.c.speaks.clone(), model: "", microphone: s.c.microphone.clone(), have: there(), shows: true, hush: false }) }
+            s.pool.to_grow = 1.0
+            s.pool.to_kick = 1.0
+            s.say("On t'écoute", "Listening", "Relâche quand tu as fini.", "Let go when you're done.")
+        }
+        .Finish => { s.hears = false; s.waits = true; s.pool.to_grow = 0.0; if s.ears is .Some(e) { e.ask(.End) }; s.say("Une seconde", "One second", "", "") }
+        .Drop => { s.hears = false; s.pool.to_grow = 0.0; if s.ears is .Some(e) { e.ask(.Drop) }; s.ask_voice() }
+        .None => {}
+    }
+}
+
+fn Win.hears_keys(mut s: Win) needs { std.sys.Process, std.os.Libc, dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
+    for _ in 0..32u64 {
+        let (what, at) = dictation.reach.next(0)
+        if what == .Nothing { return }
+        match what {
+            .KeyDown(k) => {
+                if s.step == .Open { if s.c.sounds { s.click(true, 1.0) }; s.show_board(); s.board.dive = 0.0; s.to_keys(); continue }
+                if s.step != .Key || s.down.contains(k) { continue }
+                if k == 40 { if s.sel.len() > 0 { s.take() }; continue }
+                if !s.board.caps.any({ c => c.code == k }) { continue }
+                // AltGr sends a left Ctrl of its own first.
+                if k == R_ALT { let left: Vec<u8> = []; for d in s.down { if d != L_CTRL { left.push(d) } }; s.down = left }
+                s.down.push(k)
+                s.press_cap(k, true)
+                let n = s.down.len()
+                s.choose(if n > 1 { [s.down[n - 2], k] } else { [k] })
+            }
+            .KeyUp(k) => { s.press_cap(k, false); let left: Vec<u8> = []; for d in s.down { if d != k { left.push(d) } }; s.down = left }
+            _ => s.held(what, at)
+        }
+    }
+}
+
+fn Win.hears_ears(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs } {
+    loop {
+        let e = if s.ears is .Some(e) { e.told.try_recv() } else { return }
+        match move e {
+            .Ok(.Words(w)) => if s.hears && w.len() > 0 { s.sub = w.clone() }
+            .Ok(.Level(l)) => if s.hears { s.pool.to_kick = std.f32.max(s.pool.to_kick, l * 0.7); s.coming.push(std.f32.pow(l, 0.7)) }
+            .Ok(.Language(code)) => if s.step == .Speak { if tongue_of(code) is .Some(t) { s.heard_in = t.title(s.ours); s.known = 0.0 } }
+            .Ok(.Foreign(code)) => s.foreign = code.clone()
+            .Ok(.Trouble(why)) => {
+                s.hears = false; s.waits = false; s.pool.to_grow = 0.0
+                s.hold = dictation.reach.Hold {}
+                if why == .NoPack { s.to_ready(); continue }
+                s.say("Je n'entends pas ton micro", "I can't hear your microphone", if why == .NotAllowed { "Autorise le micro pour Bloodtype dans les réglages de ton ordinateur." } else { "Branche un micro, puis tiens la touche encore une fois." }, if why == .NotAllowed { "Allow the microphone for Bloodtype in your computer's settings." } else { "Plug in a microphone, then hold the key again." })
+            }
+            .Ok(.Done { words, language }) => {
+                s.waits = false
+                if s.step == .Ready || s.step == .Bring || s.step == .Known { s.phrase = words.clone(); s.to_ready(); continue }
+                if s.step != .Speak { continue }
+                if s.foreign.len() > 0 { let code = s.foreign.clone(); s.to_known(code) } else if words.len() > 0 { s.phrase = words.clone(); s.tongue = language.clone(); s.to_ready() } else {
+                    s.say("Je n'ai rien entendu", "I didn't hear anything", "Tiens la touche, parle, puis relâche.", "Hold the key, speak, then let go.")
+                }
+            }
+            .Ok(.Wrote(_)) => {}
+            .Err(_) => return
+        }
+    }
+}
+
+/// One that another app fetched, and that writes this language; the one with the fewest mistakes. One that is known to make more than
+/// TinyASR, or that nobody measured, is not proposed here: it can still be chosen among the models.
+fn Win.lent_for(s: Win, code: str) -> Option<Model> {
+    let best: Option<Model> = .None
+    for m in s.lent {
+        if !m.hears(code) || m.wrong.len() == 0 { continue }
+        if wrong_in(m.wrong, code) is .Some(w) { if w > (wrong_in(TINY_WRONG, code) ?? 100.0) { continue } }
+        let better = if best is .Some(b) { (wrong_in(m.wrong, code) ?? 99.0) < (wrong_in(b.wrong, code) ?? 99.0) } else { true }
+        if better { best = .Some(m.clone()) }
+    }
+    best
+}
+/// It writes what was just said, from where it is.
+fn Win.use_lent(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs } {
+    let m = s.lent_for(s.tongue) ?? return
+    s.c.model = m.id.clone()
+    s.c.speaks = s.tongue.clone()
+    s.pool.to_flood = 0.0
+    if s.ears is .Some(e) { s.waits = true; s.say("Une seconde", "One second", "${m.name} lit ta phrase.", "${m.name} is transcribing."); e.ask(.Again { language: s.tongue.clone(), model: m.id.clone(), have: there() }) }
+}
+fn Win.to_known(mut s: Win, code: str) {
+    s.enter(.Known)
+    s.tongue = code.clone()
+    s.pool.to_flood = 1.0
+    let t = tongue_of(code) ?? return
+    let (name, mb) = (t.name(s.ours), weight(code))
+    if s.lent_for(code) is .Some(m) {
+        let from = if m.app.len() > 0 { m.app.clone() } else { NAME.clone() }
+        s.say("Tu parles $name", "You speak $name", "$from a déjà téléchargé ${m.name}, qui connaît ta langue. Tu n'as rien à télécharger.", "$from already has ${m.name}, which knows your language. Nothing to download.")
+        return
+    }
+    s.say("Tu parles $name", "You speak $name", "Il te faut un seul paquet, celui de ta langue : $mb Mo.", "You only need one pack, for your language: $mb MB.")
+}
+fn Win.to_tongues(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs } {
+    if s.hears { if s.ears is .Some(e) { e.ask(.Drop) }; s.hears = false }
+    dictation.reach.hold([254u8, 254])
+    s.enter(.Tongues)
+    s.pool.to_flood = 0.0
+    s.pool.to_grow = 0.0
+    s.seek = ""
+    s.fill_offer()
+    if s.back { s.say("Ajouter une langue", "Add a language", "Elle sera reconnue toute seule, comme les autres.", "Recognized automatically, like the others.") } else { s.say("Quelle langue parles-tu ?", "Which language do you speak?", "Tu ne télécharges que la tienne.", "You only download the one you need.") }
+}
+/// The languages to show: those of this computer first, then by name.
+fn Win.offered(s: Win, have: [str], here: str) -> Vec<Tongue> {
+    let all: Vec<(str, Tongue)> = []
+    let q = plain(s.seek)
+    for t in tongues() {
+        let name = t.title(s.ours)
+        let p = plain(name)
+        if q.len() > 0 && !p.contains(q) { continue }
+        if s.back && pack_for(t.code, have) is .Some(_) { continue }
+        let first = if q.len() > 0 { p.starts_with(q) } else { std.text.lower(here).starts_with(t.code) }
+        all.push(("${if first { "0" } else { "1" }}$p", t.clone()))
+    }
+    // Sixty at most.
+    for i in 1..all.len() { let j = i; while j > 0 && all[j].0 < all[j - 1].0 { all.swap(j, j - 1); j -= 1 } }
+    let out: Vec<Tongue> = []
+    for x in all { out.push(x.1.clone()) }
+    out
+}
+fn Win.fill_offer(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs } {
+    let list: Vec<(str, str, u64)> = []
+    for t in s.offered(there(), dictation.reach.tongue()) { list.push((t.code.clone(), t.title(s.ours), weight(t.code))) }
+    s.offer_list = list
+}
+/// Small letters without their marks, to look for them.
+fn plain(s: str) -> str {
+    let out = ""
+    let small = std.text.lower(s)
+    let i: u64 = 0
+    while i < small.len() {
+        let d = std.text.decode_char(small, i)
+        let c: u32 = d.c
+        let n: u64 = d.len
+        out.push(match c { 0xe0 => "a", 0xe1 => "a", 0xe2 => "a", 0xe3 => "a", 0xe4 => "a", 0xe5 => "a", 0xe7 => "c", 0xe8 => "e", 0xe9 => "e", 0xea => "e", 0xeb => "e", 0xec => "i", 0xed => "i", 0xee => "i", 0xef => "i", 0xf1 => "n", 0xf2 => "o", 0xf3 => "o", 0xf4 => "o", 0xf6 => "o", 0xf9 => "u", 0xfa => "u", 0xfb => "u", 0xfc => "u", _ => small[i..i + n].clone() })
+        i += n
+    }
+    out
+}
+
+/// The pack comes, and fills the key.
+fn Win.bring(mut s: Win) needs { dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    if pack_for(s.tongue, there()) is .Some(_) && missing(s.tongue, there()).len() == 0 { s.brought(); return }
+    s.enter(.Bring)
+    s.pool.to_flood = 0.0
+    s.bring_near(true)
+    s.start_fetch(s.tongue.clone())
+    let t = tongue_of(s.tongue) ?? return
+    let name = t.title(s.ours)
+    let mb = weight(s.tongue)
+    s.say(name, name, "0 Mo sur $mb", "0 MB of $mb")
+    if s.fetch_failed { s.failed_fetch() }
+}
+fn Win.failed_fetch(mut s: Win) { s.fetch_failed = true; s.say("Le téléchargement s'est arrêté", "Download stopped", "Vérifie ta connexion, puis réessaie. Ce qui est déjà là est gardé.", "Check your connection and try again. It picks up where it left off.") }
+fn Win.hears_fetch(mut s: Win) needs { dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let end: Option<bool> = .None
+    if s.fetch is .Some(f) {
+        loop {
+            match move f.news.try_recv() {
+                .Ok(.Going(p)) => s.got = std.f32.min(p, 1.0)
+                .Ok(.Done) => { end = .Some(true); break }
+                .Ok(.Failed) => { end = .Some(false); break }
+                .Err(_) => break
+            }
+        }
+    }
+    if s.step == .Bring && s.fetching.len() > 0 && end is .None && !s.fetch_failed && s.fetch is .Some(_) {
+        let mb = weight(s.tongue)
+        let at = (s.got * mb.to_f32()).to_u64()
+        s.sub = s.ours.say("$at Mo sur $mb", "$at MB of $mb")
+    }
+    let .Some(good) = end else { return }
+    let old = std.mem.replace(mut s.fetch, .None)
+    match move old { .Some(f) => f.end(), .None => {} }
+    if s.bringing.len() > 0 {
+        // A model that came is the one that hears from now on.
+        s.fetch_failed = !good
+        if good {
+            let id = std.mem.take(mut s.bringing)
+            // One that is kept from another app takes the place of the one over there.
+            if !id.contains("/") { s.c.model = id } else if s.c.model == id { s.c.model = kept_id(id) }
+            s.changed()
+            s.lent = others()
+            s.count_packs()
+        }
+        return
+    }
+    if s.fetching.len() == 0 { s.basics = good; s.fetch_failed = !good; if s.step == .Speak && good && !s.hears && !s.waits { s.ask_voice() }; return }
+    if s.step != .Bring { return }
+    if !good { s.failed_fetch(); return }
+    s.basics = true
+    s.brought()
+}
+fn Win.brought(mut s: Win) needs { dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    s.got = 1.0
+    s.c.speaks = s.tongue.clone()
+    if s.back { s.changed(); s.room = .Tongues; s.go_home(); return }
+    let (x, y, _, hh) = s.spot()
+    s.pool.balls = splash(x, y - hh + 16.0, 7, 430.0, 1500.0)
+    if s.foreign.len() > 0 && s.foreign == s.tongue {
+        // What was said is written at last.
+        s.waits = true
+        s.say("Une seconde", "One second", "Installé. Ta voix reste sur ton ordinateur.", "Installed. Your voice stays on your computer.")
+        if s.ears is .Some(e) { e.ask(.Again { language: s.tongue.clone(), model: "", have: there() }) }
+        return
+    }
+    s.to_ready()
+}
+fn Win.to_ready(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs } {
+    s.enter(.Ready)
+    s.pool.to_grow = 0.0
+    s.pool.to_flood = 0.0
+    if !s.board.caps.any({ c => c.near > 0.0 }) { s.bring_near(true) }
+    s.c.keys = s.sel.clone()
+    if s.tongue.len() > 0 { s.c.speaks = s.tongue.clone() }
+    s.c.save()
+    dictation.reach.hold([254u8, 254])
+    let name = s.letters.say(s.c.system(), s.sel, s.ours)
+    if s.phrase.len() > 0 {
+        let p = if s.phrase.char_count() > 420 { "${s.phrase[..byte_at(s.phrase, 418)]}…" } else { s.phrase.clone() }
+        s.say(p, p, "Voilà ta phrase, écrite sur ton ordinateur.", "Here's what you said, written on your computer.")
+    } else { s.say("C'est prêt", "You're all set", "Tiens $name et parle, où que tu sois.", "Hold $name and speak, in any app.") }
+}
+/// The words heard so far take two lines at most: the pool is under them.
+const WORDS_W: f32 = 680.0
+/// The last words, `most` characters or so.
+fn ending(s: str, most: u64) -> str {
+    let n = s.char_count()
+    if n <= most { return s.clone() }
+    let from = byte_at(s, n - most)
+    while from < s.len() { let next = from + byte_at(s[from..], 1); if s[from..next] == " " { break }; from = next }
+    "…${s[from..]}"
+}
+test "of a long phrase, the last whole words are shown" {
+    assert ending("court", 10) == "court"
+    assert ending("une très grande phrase", 10) == "… phrase"
+    assert ending("un été à la mer", 9) == "… à la mer"
+}
+fn byte_at(s: str, chars: u64) -> u64 { let i: u64 = 0; for _ in 0..chars { if i >= s.len() { return s.len() }; i += std.text.decode_char(s, i).len }; i }
+
+// ---- what is seen
+
+fn draw_first(s: Win, mut v: ui.View<Msg>) {
+    let lit = s.pool.flood > 0.5 && !s.pool.over
+    let whole = v.style(ui.Style { bg: .Some(tint(WALL)), clip_children: true })
+    v.stack("first", ui.Box { style: whole, w: .Fill, h: .Fill }) { mut v =>
+        let all = ui.Size { w: s.w, h: s.h }
+        if s.pool.over { if s.sees_keys() { v.image("keys", all, s.keys_image) }; if s.sees_pool() { v.image("pool", all, s.pool_image) } } else { if s.sees_pool() { v.image("pool", all, s.pool_image) }; if s.sees_keys() && s.step != .Tongues { v.image("keys", all, s.keys_image) } }
+        // The pointer presses keys through this.
+        if s.step == .Key || s.step == .Speak || s.step == .Open {
+            v.col("touch", ui.Box { w: .Fill, h: .Fill }) { mut v => v.space() }
+            v.catches { move e => match e.kind { .Down { .. } => .Send(Msg.Press(e.x, e.y)), .Up { .. } => .Send(Msg.Lift), .Cancel => .Send(Msg.Lift), _ => .Pass } }
+        }
+        v.col("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 24.0, top: std.f32.clamp(s.h * 0.08, 26.0, 52.0), right: 24.0, bottom: 26.0 } }) { mut v =>
+            draw_head(s, mut v, lit)
+            if s.step == .Tongues { draw_offer(s, mut v) } else { v.space() }
+            v.row("foot", ui.Box { w: .Hug, h: fixed(48.0), align: .Center, gap: 14.0 }) { mut v => draw_foot(s, mut v, lit) }
+        }
+        if s.step == .Key {
+            v.row("corner", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 4.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                let a = v.style(ui.Style { bg: .Some(none()), hover_bg: .Some(tint(LOW)), radius: 12.0 })
+                let t = words(mut v, 14.0, STRONG, if s.c.sounds { INK } else { MUTE })
+                v.row("sound", ui.Box { style: a, w: .Hug, h: fixed(40.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => draw_icon(mut v, "i", if s.c.sounds { .Sound } else { .Mute }, 20.0, if s.c.sounds { INK } else { MUTE }); v.text("t", s.ours.say("Sons", "Sounds"), t) }
+                v.on_click(.Turn(.Sounds))
+            }
+        }
+    }
+}
+
+fn draw_head(s: Win, mut v: ui.View<Msg>, lit: bool) {
+    let long = s.head.char_count() > 60
+    let size: f32 = if s.head.char_count() > 170 { 19.0 } else if long { 24.0 } else if s.w < 800.0 { 36.0 } else { 44.0 }
+    let title = v.style(ui.Style { font: ui.Font { line_height: std.f32.round(size * 1.3), ..font(size, TITLE) }, color: .Some(tint(if lit { WHITE } else { INK })), text_align: .Some(.Center) })
+    let sub = middle(mut v, 16.0, PLAIN, if lit { WHITE } else { MUTE })
+    let come = v.style(ui.Style { fade_enter: true, enter_dy: 14.0 })
+    if s.step == .Open && lit { v.col("logo", ui.Box { style: come, w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { bottom: 18.0 } }) { mut v => v.image("i", ui.Size { w: 360.0, h: 360.0 * WHITE_LOGO.1.to_f32() / WHITE_LOGO.0.to_f32() }, s.white_logo) } }
+    v.col("head-${s.n}", ui.Box { style: come, w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        if s.shown.len() > 0 {
+            let bad = s.worth is .No(_)
+            v.row("keys", ui.Box { w: .Hug, h: fixed(size * 1.5), align: .Center, gap: 14.0 }) { mut v =>
+                for i in 0..s.shown.len() {
+                    if i > 0 { let p = words(mut v, size * 0.8, STRONG, MUTE); v.text("plus-$i", "+", p) }
+                    let label = s.name_of(s.shown[i], s.shown.len() == 1 && s.shown[i] != FN)
+                    let good = s.worth is .Good
+                    keycap(mut v, "k-$i", label, size * 0.72, if good { RED } else { 0x262021 }, if good { DEEP_RED } else { 0x080607 }, if bad { MUTE } else { WHITE })
+                }
+                if s.worth is .More { let p = words(mut v, size * 0.8, STRONG, MUTE); v.text("plus", "+", p); let e = v.style(ui.Style { border: .Some(tint(EDGE)), border_w: 2.0, radius: 16.0 }); v.rect("more", ui.Box { style: e, w: fixed(size * 1.6), h: fixed(size * 1.35) }) }
+            }
+        } else if s.head.len() > 0 {
+            v.col("room", ui.Box { w: .Fill, max_w: 720.0, align: .Center }) { mut v => v.text("t", s.head, title); v.describe_heading() }
+        }
+        if s.sub.len() > 0 { v.col("sub", ui.Box { w: .Fill, max_w: if s.hears { WORDS_W } else { 560.0 }, align: .Center }) { mut v => v.text("t", if s.hears { ending(s.sub, (2.0 * std.f32.min(s.w - 48.0, WORDS_W) / 9.0).to_u64()) } else { s.sub.clone() }, sub) } }
+    }
+}
+
+fn draw_foot(s: Win, mut v: ui.View<Msg>, lit: bool) {
+    let o = s.ours
+    match s.step {
+        .Key => {
+            if s.worth is .Good && s.sel.len() > 0 { go(mut v, "take", if s.sel.len() > 1 { o.say("Prendre ces touches", "Use these keys") } else { o.say("Prendre cette touche", "Use this key") }, false, .Take) }
+            if s.back { quiet(mut v, "cancel", o.say("Annuler", "Cancel"), false, .Cancel) }
+        }
+        .Speak => if s.hears || s.waits {
+            let come = v.style(ui.Style { fade_enter: true, enter_dy: 12.0, enter_first: true })
+            if s.heard_in.len() > 0 {
+                let t = words(mut v, 20.0, TITLE, INK)
+                v.row("found-${s.heard_in}", ui.Box { style: come, w: .Hug, h: fixed(44.0), align: .Center, gap: 10.0 }) { mut v => draw_icon(mut v, "i", .Tick, 22.0, GLOW); v.text("t", s.heard_in, t) }
+            } else {
+                let t = words(mut v, 15.0, PLAIN, MUTE)
+                v.row("seeks", ui.Box { style: come, w: .Hug, h: fixed(44.0), align: .Center }) { mut v => v.text("t", o.say("Je cherche ta langue", "Detecting your language"), t) }
+            }
+        } else if s.t > 1.1 {
+            if s.fetch_failed && !s.basics { quiet(mut v, "again", o.say("Réessayer", "Try again"), false, .ToVoice) }
+            quiet(mut v, "mine", o.say("Je choisis ma langue", "Choose my language"), false, .ToTongues)
+            quiet(mut v, "keys", if s.sel.len() > 1 { o.say("Changer de touches", "Change keys") } else { o.say("Changer de touche", "Change key") }, false, .ToKeys)
+        }
+        .Known => if s.waits {} else if s.lent_for(s.tongue) is .Some(m) {
+            go(mut v, "lent", o.say("Utiliser ${m.name}", "Use ${m.name}"), lit, .UseLent)
+            quiet(mut v, "bring", o.say("Télécharger TinyASR, ${weight(s.tongue)} Mo", "Download TinyASR, ${weight(s.tongue)} MB"), lit, .Bring)
+            quiet(mut v, "not", o.say("Ce n'est pas ma langue", "That's not my language"), lit, .ToTongues)
+        } else {
+            go(mut v, "bring", o.say("Télécharger", "Download"), lit, .Bring)
+            quiet(mut v, "not", o.say("Ce n'est pas ma langue", "That's not my language"), lit, .ToTongues)
+        }
+        .Tongues => if s.back { quiet(mut v, "cancel", o.say("Annuler", "Cancel"), false, .Cancel) } else { quiet(mut v, "voice", o.say("Revenir à la voix", "Use my voice instead"), false, .ToVoice) }
+        .Bring => { if s.fetch_failed { go(mut v, "again", o.say("Réessayer", "Try again"), false, .Bring) }; if !s.waits { quiet(mut v, "stop", o.say("Arrêter", "Stop"), false, .Stop) } }
+        .Ready => go(mut v, "done", o.say("Commencer à dicter", "Start dictating"), false, .Finish)
+        _ => {}
+    }
+}
+
+fn draw_offer(s: Win, mut v: ui.View<Msg>) {
+    v.col("offer", ui.Box { w: .Fill, h: .Fill, max_w: 660.0, gap: 12.0, pad: ui.Insets { top: 20.0, bottom: 12.0 } }) { mut v =>
+        field(mut v, "seek", s.ours.say("Chercher une langue", "Search languages"), s.seek, .Fill) { move t => Msg.Seek(t) }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("in", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                let all = s.offer_list
+                let card = v.style(ui.Style { bg: .Some(tint(LOW)), hover_bg: .Some(tint(RED)), pressed_bg: .Some(tint(DEEP_RED)), radius: 12.0 })
+                let name = words(mut v, 15.0, STRONG, INK)
+                let light = words(mut v, 13.0, PLAIN, INK)
+                let i: u64 = 0
+                while i < all.len() {
+                    v.row_ix(i, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        for j in i..i + 3 {
+                            if j >= all.len() { v.rect("none-$j", ui.Box { w: .Fill, h: fixed(46.0) }); continue }
+                            v.row("t-$j", ui.Box { style: card, w: .Fill, h: fixed(46.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => v.text_box("n", all[j].1, .Fill, fixed(21.0), name); v.text("s", "${all[j].2} ${s.ours.say("Mo", "MB")}", light) }
+                            v.on_click(Msg.Tongue(all[j].0.clone()))
+                        }
+                    }
+                    i += 3
+                }
+                if all.len() == 0 { let t = words(mut v, 15.0, PLAIN, MUTE); v.text("no", s.ours.say("Aucune langue de ce nom.", "No language by that name"), t) }
+            }
+        }
+    }
+}

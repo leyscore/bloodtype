@@ -1,0 +1,46 @@
+/// The microphone, and short sounds.
+namespace dictation.sound
+
+pub shareable extern service Native {
+    priv fn open(name: [u8]) -> i32 = "dictation_sound_open"
+    priv fn read(mut to: [i16], least: u64, ms: u32) -> u64 = "dictation_sound_read"
+    priv fn close() = "dictation_sound_close"
+    priv fn names(mut to: [u8]) -> u64 = "dictation_sound_names"
+    priv fn play(from: [i16]) = "dictation_sound_play"
+    priv fn hush(what: u32) = "dictation_sound_hush"
+}
+
+/// Why nothing is heard.
+@derive(Copy, Eq, Show)
+pub enum Deaf { NoMicrophone, NotAllowed }
+
+/// The microphone of that name, the system's own if it is empty or gone.
+pub fn open(name: str) -> Option<Deaf> needs { Native } {
+    let b = std.bytes.of_str(name)
+    match Native.open(b.view_of()) { 0 => .None, 2 => .Some(.NotAllowed), _ => .Some(.NoMicrophone) }
+}
+pub fn close() needs { Native } { Native.close() }
+
+/// What was said since the last time: at least `least` samples, unless `ms` go by.
+pub fn read(least: u64, ms: u32) -> Vec<f32> needs { Native } {
+    let b = Vec.filled<i16>(16000, 0)
+    let n = Native.read(mut b, least, ms)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for x in b[..n] { out.push(x.to_f32() / 32768.0) }
+    out
+}
+
+pub fn names() -> Vec<str> needs { Native } {
+    let b = Vec.filled<u8>(8192, 0)
+    let n = Native.names(mut b)
+    let out: Vec<str> = []
+    for l in std.text.from_utf8_lossy(b[..n]).split("\n") { if l.len() > 0 { out.push(l.clone()) } }
+    out
+}
+
+pub fn play(sound: [i16]) needs { Native } { Native.play(sound) }
+
+/// Lowers what the computer plays, music or a film, or gives it back as it was.
+pub fn hush(on: bool) needs { Native } { Native.hush(if on { 1 } else { 0 }) }
+/// Waits until the sound is as it was: the program can end.
+pub fn settled() needs { Native } { Native.hush(2) }

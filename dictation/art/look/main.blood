@@ -1,0 +1,53 @@
+/// `look DIR`: every picture, as PAM files.
+namespace dictation.art.look
+
+pub fn main() { provide { std.sys.Host, std.tasks.PoolTasks } { run() } }
+
+fn put(name: str, p: dictation.art.Picture, ms: f64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let b = std.bytes.of_str("P7\nWIDTH ${p.w}\nHEIGHT ${p.h}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    for x in p.px { b.push(x) }
+    std.sys.Fs.write("${std.sys.Env.arg(0) ?? "."}/$name.pam", b) catch { _ => {} }
+    std.sys.Stdio.eprintln("$name ${p.w}x${p.h} ${std.text.fmt_f64_fixed(ms, 1)} ms")
+}
+fn timed(name: str, l: dictation.art.Liquid, under: f32) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = l.paint(under)
+    let t = std.perf.now_ns()
+    let p = l.paint(under)
+    put(name, p, (std.perf.now_ns() - t).to_f64() / 1000000.0)
+}
+fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    timed("pool", dictation.art.Liquid { w: 820.0, h: 600.0, k: 1.0, time: 3.0, x: 410.0, y: 330.0, hw: 115.0, hh: 85.0, grow: 1.0, kick: 0.6 }, 0.22)
+    timed("flood", dictation.art.Liquid { w: 820.0, h: 600.0, k: 0.75, time: 5.0, x: 410.0, y: 330.0, hw: 115.0, hh: 85.0, flood: 1.0 }, 0.22)
+    timed("drain", dictation.art.Liquid { w: 820.0, h: 600.0, k: 1.0, time: 5.0, x: 410.0, y: 330.0, hw: 115.0, hh: 85.0, flood: 1.0, cut: 220.0 }, 0.22)
+    timed("drop", dictation.art.Liquid { w: 820.0, h: 600.0, k: 1.0, time: 5.0, edge: 0.0 - 4.0, balls: [dictation.art.Ball { x: 410.0, y: 46.0, r: 24.0 }, dictation.art.Ball { x: 410.0, y: 18.0, r: 12.0 }] }, 0.22)
+    timed("bubble", dictation.art.Liquid { shape: .Bubble, w: 460.0, h: 110.0, k: 2.0, time: 2.0, x: 230.0, y: 58.0, hw: 150.0, hh: 27.0, r: 19.0, kick: 0.7, base: 110.0 }, 0.22)
+    board("board", 1.0, 0.0)
+    board("board2", 2.0, 0.0)
+    board("hero", 1.0, 1.0)
+}
+
+/// A keyboard without letters: they are drawn by the system, which is not here.
+fn board(name: str, k: f32, near: f32) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let t = std.perf.now_ns()
+    let b = dictation.art.Keyboard { k, room: dictation.art.room() }
+    std.sys.Stdio.eprintln("room ${std.text.fmt_f64_fixed((std.perf.now_ns() - t).to_f64() / 1000000.0, 1)} ms")
+    let rows: [[f32]; 6] = [[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0], [1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.5], [1.8, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.2], [2.3, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.7], [1.5, 1.25, 1.25, 6.25, 1.5, 1.25, 2.0]]
+    let letter = dictation.art.Legend { w: 20, h: 24, scale: 40.0 }
+    for y in 0..24u64 { for x in 0..20u64 { letter.cover.push(if x < 4 || y < 4 || (y > 9 && y < 14) { 255 } else { 0 }) } }
+    for y in 0..6u64 {
+        let x: f32 = 0.0 - 7.5
+        for i in 0..rows[y].len() {
+            let w = rows[y][i]
+            if y == 0 && i > 0 && (i - 1) % 4 == 0 { x += 2.0 / 3.0 }
+            b.caps.push(dictation.art.Cap { code: 0, w, wide: w, x: x + w / 2.0, y: [0.07f32, 0.07, 0.04, 0.02, 0.02, 0.02][y], z: (if y > 0 { y.to_f32() - 2.42 } else { 0.0f32 - 2.72 }) + 0.02, tilt: [0.10f32, 0.09, 0.05, 0.0, 0.0 - 0.035, 0.0 - 0.035][y], can: y == 0 || y == 5, legend: letter.clone() })
+            x += w
+        }
+    }
+    let last = b.caps.len() - 1
+    b.caps[last].chosen = true; b.caps[last].fill = 1.0; b.caps[last].lift = 0.3; b.caps[last].near = near
+    if near > 0.0 { b.board = false; b.caps[last].fill = 0.55 }
+    let _ = b.paint()
+    let t2 = std.perf.now_ns()
+    let p = b.paint()
+    put(name, p, (std.perf.now_ns() - t2).to_f64() / 1000000.0)
+}

@@ -1,0 +1,266 @@
+/// The bubble of every day: it rises from the bottom of the screen, follows the voice, shows the words as they come, and
+/// asks what it has to ask. When the keys are let go it becomes a drop again, that flies to where the words are written, as
+/// on the page of Bloodtype: both are to change together. One picture, drawn here, that the system only shows.
+namespace dictation.app
+
+/// In points.
+const WIDE: f32 = 540.0
+const HIGH: f32 = 116.0
+const TEXT: f32 = 15.0
+/// The most that a line takes; its start fades.
+const LINE: f32 = 420.0
+/// Where it rests, from the bottom, and how high it is.
+const RESTS: f32 = 50.0
+const TALL: f32 = 54.0
+/// The drop: its size before it flies, seconds to become it, then to fly, and the size of a letter, that measures its way.
+const DROP: f32 = 24.0
+const SHRINKS: f32 = 0.17
+const FLIES: f32 = 0.33
+const EM: f32 = 14.0
+/// The most that one picture moves it on, in seconds: a computer that stalls slows it down, and none of its way is lost.
+const MOST: f32 = 0.034
+/// The picture of what flies, on each side.
+const AIR: f32 = 132.0
+/// For `gone`: the keys were not let go.
+const HELD: f32 = -1.0
+
+/// What there is to say. With `button`, a click on it does something, and the cross at its right closes it.
+@derive(Eq)
+pub struct Says { pub text: str = "", pub button: str = "", pub cross: bool = false }
+
+pub struct Bubble {
+    pub open: bool = false
+    says: Says = Says {}
+    /// Its middle and width now, and how fast they change.
+    y: f32 = 160.0, vy: f32 = 0.0, w: f32 = 70.0, vw: f32 = 0.0, h: f32 = 54.0
+    kick: f32 = 0.0, time: f32 = 0.0
+    line: dictation.reach.Line = dictation.reach.Line {}
+    button: dictation.reach.Line = dictation.reach.Line {}
+    k: f32 = 1.0
+    shown: bool = false
+    /// Seconds since the keys were let go, less than 0 when they were not; how wide it was then.
+    gone: f32 = HELD, was: f32 = 0.0
+    /// Where it flies, in points from the middle of the bottom, to the right and up; for how long; from how high; and where
+    /// it was one picture before.
+    goal: Option<(f32, f32)> = .None
+    air: f32 = 0.0, from: f32 = 0.0, x: f32 = 0.0, up: f32 = 0.0
+}
+
+pub fn Bubble.say(mut b: Bubble, s: Says) needs { dictation.reach.Native } {
+    if !b.open {
+        b.open = true
+        b.k = dictation.reach.scale()
+        if !b.shown { b.y = HIGH + 44.0; b.vy = 0.0; b.w = 70.0; b.h = TALL }
+    } else if b.says == s && b.gone < 0.0 { return }
+    // It had something to say after all: it comes up again if it was already away.
+    if b.air > 0.0 { b.y = HIGH + 44.0; b.vy = 0.0; b.w = 70.0; b.h = TALL }
+    b.gone = HELD
+    b.goal = .None
+    b.air = 0.0
+    b.line = if s.text.len() > 0 { dictation.reach.draw_line(tail(s.text, 90), TEXT * b.k, 500) } else { dictation.reach.Line {} }
+    b.button = if s.button.len() > 0 { dictation.reach.draw_line(s.button, 14.0 * b.k, 600) } else { dictation.reach.Line {} }
+    b.kick = std.f32.max(b.kick, 0.5)
+    b.says = Says { text: s.text.clone(), button: s.button.clone(), cross: s.cross }
+}
+pub fn Bubble.close(mut b: Bubble) { b.open = false; b.gone = HELD; b.goal = .None; b.air = 0.0 }
+/// The keys were let go: a drop again, that waits for the words.
+pub fn Bubble.let_go(mut b: Bubble) { if b.open { b.gone = 0.0; b.was = b.w; b.goal = .None; b.air = 0.0 } }
+/// The words are here: it goes where they are written. `to`: pixels from the middle of the bottom of the screen.
+pub fn Bubble.fly(mut b: Bubble, to: Option<(i32, i32)>) {
+    if b.gone < 0.0 { b.close(); return }
+    let .Some((x, up)) = to else { b.close(); return }
+    b.goal = .Some((x.to_f32() / b.k, up.to_f32() / b.k))
+}
+/// Whether it moves too fast for a picture to be missed.
+pub fn Bubble.hurries(b: Bubble) -> bool { b.gone >= 0.0 }
+/// How loud the voice is.
+pub fn Bubble.hear(mut b: Bubble, level: f32) { b.kick = std.f32.max(b.kick, level) }
+/// Whether it moves, or shows at all.
+pub fn Bubble.lives(b: Bubble) -> bool { b.open || b.shown }
+
+/// The end of a text, from the start of a word.
+fn tail(s: str, most: u64) -> str {
+    if s.char_count() <= most { return s.clone() }
+    let at = s.len()
+    for _ in 0..most { if at > 0 { at = before(s, at) } }
+    while at < s.len() && s.byte(at) != ' ' { at += 1 }
+    s[std.num.min(at + 1, s.len())..].clone()
+}
+
+fn Bubble.wide(b: Bubble) -> f32 {
+    let w = std.f32.min(b.line.w.to_f32() / b.k, LINE)
+    if b.button.w > 0 { w += b.button.w.to_f32() / b.k + 44.0 }
+    std.f32.max(120.0, w + 48.0 + (if b.says.cross { 26.0 } else { 0.0 }))
+}
+
+/// A moment later, `dt` seconds: moves and shows it.
+pub fn Bubble.step(mut b: Bubble, dt: f32) needs { dictation.reach.Native, std.tasks.Tasks } {
+    if !b.lives() { return }
+    if b.gone >= 0.0 && b.gone + dt >= SHRINKS && b.goal is .Some(to) { b.fly_on(to, dt); return }
+    let left = std.f32.min(dt, 0.1)
+    // The springs are stiff: small steps.
+    while left > 0.0 {
+        let d = std.f32.min(left, 0.008)
+        left -= d
+        let y = if b.open { HIGH - RESTS } else { HIGH + 46.0 }
+        b.vy += ((y - b.y) * 210.0 - b.vy * 19.0) * d
+        b.y += b.vy * d
+        b.vw += (((if b.open { b.wide() } else { 70.0 }) - b.w) * 190.0 - b.vw * 20.0) * d
+        b.w = std.f32.max(40.0, b.w + b.vw * d)
+        b.h += (TALL - b.h) * std.f32.min(1.0, d * 16.0)
+    }
+    if b.gone >= 0.0 {
+        b.gone += dt
+        let e = soft(b.gone / SHRINKS)
+        // A long wait beats like a heart.
+        let late = std.f32.max(0.0, b.gone - 0.5)
+        let beat = 3.0 * std.f32.max(0.0, std.f32.sin(late * 7.0)) * std.f32.min(1.0, late * 2.0)
+        b.vw = 0.0
+        b.w = b.was + (DROP - b.was) * e + beat
+        b.h = TALL + (DROP - TALL) * e + beat
+    }
+    b.kick *= std.f32.exp(0.0 - dt * 4.0)
+    b.time += dt
+    if !b.open && b.y > HIGH + 38.0 { b.shown = false; dictation.reach.hide_over(); return }
+    b.shown = true
+    let p = b.paint()
+    dictation.reach.show_over(p.px, p.w, p.h, b.open && b.gone < 0.0 && (b.button.w > 0 || b.says.cross), (0, 0))
+}
+
+/// From 0 to 1, slow at both ends.
+fn soft(t: f32) -> f32 { let x = std.f32.clamp(t, 0.0, 1.0); x * x * (3.0 - 2.0 * x) }
+
+/// How long it has been in the air at its first picture there. The words may come long after it became a drop: it leaves from
+/// where it is, all of its way still to go.
+fn takes_off(gone: f32, dt: f32) -> f32 { std.f32.clamp(gone + dt - SHRINKS, 0.001, std.f32.min(std.f32.max(dt, 0.001), MOST)) }
+
+/// Its way through the air: a round one, with two smaller drops behind it that it draws along.
+fn Bubble.fly_on(mut b: Bubble, to: (f32, f32), dt: f32) needs { dictation.reach.Native, std.tasks.Tasks } {
+    let first = b.air == 0.0
+    if first { b.from = HIGH - b.y; b.x = 0.0; b.up = b.from; b.air = takes_off(b.gone, dt) } else { b.air += std.f32.min(dt, MOST) }
+    b.time += dt
+    let t = b.air / FLIES
+    if t >= 1.0 {
+        b.close()
+        b.shown = false
+        dictation.reach.hide_over()
+        return
+    }
+    let e = soft(t)
+    let (x, up) = (to.0 * e, b.from + (to.1 - b.from) * e + std.f32.sin(3.1415927 * t) * EM * 3.0)
+    let r = EM * (0.9 - 0.6 * e)
+    // What is behind follows how fast it goes, whatever the time between two pictures.
+    let pace = 2.6 / (60.0 * std.f32.max(0.002, if first { b.air } else { dt }))
+    let (dx, dy) = ((x - b.x) * pace, (b.up - up) * pace)
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    let m = if far > r * 1.9 { r * 1.9 / far } else { 1.0 }
+    b.x = x
+    b.up = up
+    // The picture goes by whole pixels, and what is in it by less.
+    let (px, low) = (std.f32.round(x * b.k), std.f32.max(0.0, std.f32.round((up - AIR / 2.0) * b.k)))
+    let (cx, cy) = (AIR / 2.0 + x - px / b.k, AIR + low / b.k - up)
+    let p = dictation.art.Liquid {
+        shape: .Bubble, w: AIR, h: AIR, k: b.k, time: b.time, base: AIR + low / b.k
+        balls: [dictation.art.Ball { x: cx, y: cy, r }, dictation.art.Ball { x: cx - dx * m * 0.55, y: cy - dy * m * 0.55, r: r * 0.72 }, dictation.art.Ball { x: cx - dx * m, y: cy - dy * m, r: r * 0.42 }]
+    }.paint(0.25)
+    // Exactly at its place of rest, it still flies.
+    let at = (px.to_i32(), low.to_i32())
+    dictation.reach.show_over(p.px, p.w, p.h, false, if at == (0, 0) { (0, 1) } else { at })
+}
+
+/// What a click so far from its left means. `x`: pixels.
+pub fn Bubble.hit(b: Bubble, x: u32) -> Option<bool> {
+    if b.button.w == 0 && !b.says.cross { return .None }
+    let at = x.to_f32() / b.k - b.width() / 2.0
+    if b.says.cross && at > b.w / 2.0 - 40.0 { return .Some(false) }
+    if b.button.w > 0 { .Some(true) } else { .None }
+}
+
+/// The picture is no wider than it must when it takes clicks: what is under it stays within reach.
+fn Bubble.width(b: Bubble) -> f32 { if b.button.w > 0 || b.says.cross { b.wide() + 60.0 } else { WIDE } }
+
+fn Bubble.paint(b: Bubble) -> dictation.art.Picture needs { std.tasks.Tasks } {
+    let w = b.width()
+    let p = dictation.art.Liquid { shape: .Bubble, w, h: HIGH, k: b.k, time: b.time, x: w / 2.0, y: b.y, hw: b.w / 2.0, hh: b.h / 2.0, r: std.f32.min(19.0, b.h / 2.0), kick: b.kick, base: HIGH }.paint(0.25)
+    // The words leave before it is small.
+    let a = if b.gone < 0.0 { 1.0f32 } else { std.f32.max(0.0, 1.0 - b.gone / 0.15) }
+    if a <= 0.0 { return p }
+    let left = w / 2.0 - b.wide() / 2.0 + 24.0
+    let clip = ((w / 2.0 - b.w / 2.0 + 14.0) * b.k, (w / 2.0 + b.w / 2.0 - 14.0) * b.k)
+    let base = (b.y + 5.4) * b.k
+    let shown = std.f32.min(b.line.w.to_f32(), LINE * b.k)
+    let hidden = b.line.w.to_f32() - shown
+    ink(mut p, b.line, left * b.k - hidden, base, if hidden > 0.0 { std.f32.max(clip.0, left * b.k) } else { clip.0 }, clip.1, if hidden > 0.0 { 26.0 * b.k } else { 6.0 * b.k }, a)
+    if b.button.w > 0 {
+        let x = left + shown / b.k + 20.0
+        let wide = b.button.w.to_f32() / b.k + 24.0
+        if x + wide < w / 2.0 + b.w / 2.0 - 4.0 { pill(mut p, x * b.k, (b.y - 15.0) * b.k, wide * b.k, 30.0 * b.k) }
+        ink(mut p, b.button, (x + 12.0) * b.k, (b.y + 5.0) * b.k, clip.0, clip.1, 1.0, 1.0)
+    }
+    if b.says.cross { cross(mut p, (w / 2.0 + b.w / 2.0 - 24.0) * b.k, b.y * b.k, 4.5 * b.k, 0.9 * b.k) }
+    p
+}
+
+/// White over what is there, `a` of it.
+fn lighten(mut p: dictation.art.Picture, x: u64, y: u64, a: f32) {
+    if x >= p.w || y >= p.h || a <= 0.0 { return }
+    let at = (y * p.w + x) * 4
+    for c in 0..4u64 { p.px[at + c] = std.f32.min(255.0, p.px[at + c].to_f32() * (1.0 - a) + 255.0 * a + 0.5).to_u8() }
+}
+/// A line of text, from `x`, standing on `y`; nothing of it left of `from` or right of `to`, where it fades over `fade`.
+fn ink(mut p: dictation.art.Picture, l: dictation.reach.Line, x: f32, y: f32, from: f32, to: f32, fade: f32, a: f32) {
+    let (x0, y0) = (std.f32.round(x).to_i64(), std.f32.round(y).to_i64() - l.up.to_i64())
+    for j in 0..l.h {
+        let py = y0 + j.to_i64()
+        if py < 0 || py >= p.h.to_i64() { continue }
+        for i in 0..l.w {
+            let c = l.cover[j * l.w + i]
+            let px = x0 + i.to_i64()
+            if c == 0 || px < 0 { continue }
+            let f = px.to_f32()
+            if f < from || f > to { continue }
+            lighten(mut p, px.to_u64(), py.to_u64(), c.to_f32() / 255.0 * a * std.f32.min(1.0, std.f32.min((f - from) / fade, (to - f) / fade)))
+        }
+    }
+}
+fn pill(mut p: dictation.art.Picture, x: f32, y: f32, w: f32, h: f32) {
+    let r = h / 2.0
+    for j in std.f32.max(0.0, y).to_u64()..std.f32.max(0.0, y + h + 1.0).to_u64() {
+        for i in std.f32.max(0.0, x).to_u64()..std.f32.max(0.0, x + w + 1.0).to_u64() {
+            let (qx, qy) = (std.f32.max(std.f32.abs(i.to_f32() + 0.5 - x - w / 2.0) - w / 2.0 + r, 0.0), j.to_f32() + 0.5 - y - r)
+            lighten(mut p, i, j, 0.17 * std.f32.clamp(r - std.f32.sqrt(qx * qx + qy * qy) + 0.5, 0.0, 1.0))
+        }
+    }
+}
+fn cross(mut p: dictation.art.Picture, x: f32, y: f32, r: f32, half: f32) {
+    if y - r < 1.0 || x - r < 1.0 { return }
+    for j in (y - r - 1.0).to_u64()..(y + r + 2.0).to_u64() {
+        for i in (x - r - 1.0).to_u64()..(x + r + 2.0).to_u64() {
+            let (dx, dy) = (i.to_f32() + 0.5 - x, j.to_f32() + 0.5 - y)
+            let d = std.f32.min(std.f32.abs(dx - dy), std.f32.abs(dx + dy)) * 0.7071
+            let out = std.f32.max(std.f32.abs(dx), std.f32.abs(dy)) - r
+            lighten(mut p, i, j, 0.8 * std.f32.clamp(half + 0.5 - std.f32.max(d, out), 0.0, 1.0))
+        }
+    }
+}
+
+test "the end of a long text begins with a whole word" {
+    assert tail("un deux trois", 20) == "un deux trois"
+    assert tail("un deux été trois", 8) == "trois"
+}
+test "the drop flies all of its way, however late the words come" {
+    assert takes_off(0.0, 0.2) < 0.035
+    assert takes_off(0.165, 0.007) < 0.003
+    assert takes_off(0.6, 0.007) < 0.008
+    assert takes_off(3.0, 0.3) < 0.035
+}
+test "a line of text has a size and some ink" {
+    provide { dictation.reach.Native } {
+        let font = std.enc.base64_decode_vec(ONEST_MEDIUM, .Standard) catch { _ => [] }
+        assert font.len() > 50000
+        dictation.reach.use_font(font)
+        let l = dictation.reach.draw_line("Bonjour é", 30.0, 500)
+        assert l.w > 100 && l.w < 200 && l.h > 30 && l.up > 20 && l.up < l.h
+        assert l.cover.any({ c => c == 255 })
+    }
+}

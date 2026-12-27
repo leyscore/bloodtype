@@ -1,0 +1,43 @@
+/// The microphone, or for a trial the sound file that BLOODTYPE_MICROPHONE names, heard as if somebody said it now.
+namespace dictation.app
+
+struct Tape {
+    /// Empty: the real microphone.
+    sound: Vec<f32> = []
+    /// When it began, and how much of it was heard.
+    since: u64 = 0
+    at: u64 = 0
+}
+
+fn tape() -> Tape needs { std.sys.Env, std.sys.Fs } {
+    let file = std.sys.Env.var("BLOODTYPE_MICROPHONE") ?? ""
+    if file.len() == 0 { return Tape {} }
+    let b = std.sys.Fs.read(file) catch { _ => return Tape {} }
+    Tape { sound: of_wav(b) ?? [] }
+}
+
+fn Tape.open(mut t: Tape, name: str) -> Option<dictation.sound.Deaf> needs { std.sys.Clock, dictation.sound.Native } {
+    if t.sound.len() == 0 { return dictation.sound.open(name) }
+    t.since = std.sys.Clock.now()
+    t.at = 0
+    .None
+}
+
+fn Tape.read(mut t: Tape, least: u64, ms: u32) -> Vec<f32> needs { std.sys.Clock, dictation.sound.Native } {
+    if t.sound.len() == 0 { return dictation.sound.read(least, ms) }
+    let until = std.sys.Clock.now() + ms.to_u64() * 1000000
+    loop {
+        let now = std.sys.Clock.now()
+        let said = ((now - t.since) / 1000 * RATE / 1000000)
+        if said >= t.at + least || now >= until {
+            let out: Vec<f32> = Vec.with_capacity(said - t.at)
+            // Then silence.
+            for i in t.at..said { out.push(if i < t.sound.len() { t.sound[i] } else { 0.0 }) }
+            t.at = said
+            return out
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+fn Tape.close(t: Tape) needs { dictation.sound.Native } { if t.sound.len() == 0 { dictation.sound.close() } }

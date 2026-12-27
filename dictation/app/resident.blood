@@ -1,0 +1,340 @@
+/// The one that stays: the icon by the clock, the keys that are held, the bubble and the words that are written. It has no
+/// window, so it stays small; the window is another process, that it starts and listens to.
+namespace dictation.app
+
+/// What the dictation is doing.
+@derive(Copy, Eq)
+enum Now { Rests, Hears, Writes, Asks, Fetches }
+
+/// A window that is open, and what it said that is not a whole line yet.
+linear struct Pane { child: std.sys.IoChild, rest: str }
+
+linear struct Stays {
+    ears: Ears
+    fetch: Option<Fetch>
+    pane: Option<Pane>
+    c: Choices
+    ours: Ours
+    hold: dictation.reach.Hold
+    bubble: Bubble
+    now: Now
+    /// Until when what the bubble says stays, in milliseconds of the clock; 0: until something happens.
+    until: u64
+    /// Where the words go, its name, and since when they are said.
+    place: u64
+    app: str
+    since: u64
+    /// Another language that was heard, whose pack is not here.
+    foreign: str
+    /// Words that could not be written.
+    stuck: str
+    /// Those that are being written; none: nothing is.
+    sent: str
+    /// Where and when the last words were written: the next ones begin after a space.
+    last: (u64, u64)
+    leaves: bool
+}
+
+fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// 0: it left, or it was already there and showed its window. `quiet`: opened with the computer.
+pub fn stay(quiet: bool) -> u8 needs { dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Threads, std.os.Libc, ears.card.Cards, std.tasks.Tasks } {
+    if dictation.reach.begin(true) is .Some(why) {
+        if why == .Already { return 0 }
+        std.sys.Stdio.eprintln("bloodtype: the keys cannot be listened to ($why)")
+        return 1
+    }
+    let font = std.enc.base64_decode_vec(ONEST_MEDIUM, .Standard) catch { _ => [] }
+    dictation.reach.use_font(font)
+    let .Some(ears) = open_ears() else { dictation.reach.end(); return 1 }
+    let s = Stays {
+        ears: move ears, fetch: .None, pane: .None, c: choices(), ours: ours_of(dictation.reach.tongue()), hold: dictation.reach.Hold {}, bubble: Bubble {}
+        now: .Rests, until: 0, place: 0, app: "", since: 0, foreign: "", stuck: "", sent: "", last: (0, 0), leaves: false
+    }
+    s.settle()
+    icon(false)
+    if s.c.keys.len() == 0 || !quiet && s.c.keys.len() > 0 { s.window("") }
+    let frame = clock_ms()
+    while !s.leaves {
+        let wait: u32 = if s.bubble.hurries() { 7 } else if s.bubble.lives() { 16 } else if s.fetch is .Some(_) || s.now == .Writes || s.sent.len() > 0 { 40 } else if s.pane is .Some(_) { 100 } else { 3600000 }
+        let (what, at) = dictation.reach.next(wait)
+        s.happens(what, at)
+        s.hears_ears()
+        s.hears_fetch()
+        s.hears_pane()
+        let t = clock_ms()
+        if s.until > 0 && t >= s.until { s.until = 0; if s.now == .Asks { s.now = .Rests; s.stuck = "" }; s.bubble.close() }
+        if s.bubble.lives() { s.bubble.step((t - frame).to_f32() / 1000.0) }
+        frame = t
+    }
+    s.leave()
+    0
+}
+
+fn Stays.leave(move s: Stays) needs { dictation.reach.Native, std.sys.Process } {
+    let Stays { ears, fetch, pane, .. } = move s
+    match move fetch { .Some(f) => f.end(), .None => {} }
+    shut(move pane)
+    ears.close()
+    dictation.reach.end()
+}
+
+/// The keys and the menu follow the choices.
+fn Stays.settle(mut s: Stays) needs { dictation.reach.Native } {
+    s.hold = dictation.reach.Hold { one_press: s.c.one_press }
+    if s.c.keys.len() > 0 { dictation.reach.hold(s.c.keys) }
+    let o = s.ours
+    dictation.reach.set_menu("$NAME\n${o.say("Ouvrir", "Open")}\n${o.say("Réglages", "Settings")}\n\n${o.say("Copier la dernière dictée", "Copy the last dictation")}\n${o.say("Écrire encore la dernière dictée", "Paste the last dictation again")}\n\n${o.say("Quitter", "Quit")}")
+}
+
+fn Stays.window(mut s: Stays, page: str) needs { std.sys.Env, std.sys.Process, std.os.Libc } {
+    match move std.mem.replace(mut s.pane, .None) {
+        .Some(p) => {
+            p.child.write_all(std.bytes.of_str("$page\n")) catch { _ => {} }
+            let none = std.mem.replace(mut s.pane, .Some(move p))
+            shut(move none)
+            return
+        }
+        .None => {}
+    }
+    let self_ = std.os.self_path() catch { _ => return }
+    let c = std.sys.command(self_)
+    c.args = ["--window"]
+    if page.len() > 0 { c.args.push(page.clone()) }
+    // The window speaks the language that was asked for this time, on a Mac.
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) { if a != "--quiet" { c.args.push(a.clone()) }; i += 1 }
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) catch { _ => return }
+    let none = std.mem.replace(mut s.pane, .Some(Pane { child: move child, rest: "" }))
+    shut(move none)
+}
+fn shut(move p: Option<Pane>) needs { std.sys.Process } { match move p { .Some(p) => { let Pane { child, .. } = move p; child.abort() }, .None => {} } }
+
+fn Stays.happens(mut s: Stays, what: dictation.reach.Happened, at: u64) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc } {
+    match what {
+        .Nothing => return
+        .Menu(n) => {
+            match n {
+                1 => s.window("")
+                2 => s.window("settings")
+                4 => { if last_said() is .Some(d) { dictation.reach.copy(d.text); s.tell(s.ours.say("Copié", "Copied"), 1200) } }
+                5 => {
+                    // The app that was in front before the menu takes a moment to be there again.
+                    let _ = dictation.reach.next(350)
+                    if last_said() is .Some(d) { s.place = dictation.reach.front(); s.write(d.text) }
+                }
+                7 => s.leaves = true
+                _ => {}
+            }
+            return
+        }
+        .Called => { s.window(""); return }
+        .Click(x) => { match s.bubble.hit(x) { .Some(true) => s.accept(), .Some(false) => s.refuse(), .None => {} }; return }
+        .KeyDown(_) => return
+        .KeyUp(_) => return
+        _ => {}
+    }
+    match s.hold.heard(what, at) {
+        .Start => {
+            if s.c.keys.len() == 0 { return }
+            let have = there()
+            s.now = .Hears
+            s.until = 0
+            s.foreign = ""
+            s.stuck = ""
+            s.since = clock_ms()
+            s.place = dictation.reach.front()
+            s.app = dictation.reach.front_name()
+            dictation.reach.aim(true)
+            let _ = s.ears.ask(.Begin { language: s.c.speaks.clone(), model: s.c.model.clone(), microphone: s.c.microphone.clone(), have, shows: s.c.live, hush: s.c.hush })
+            icon(true)
+            s.bubble.say(Says { text: s.ours.say("Je t'écoute", "Listening") })
+        }
+        .Finish => { if s.now != .Hears { return }; s.now = .Writes; s.since = clock_ms() - s.since; let _ = s.ears.ask(.End); icon(false); s.bubble.let_go(); dictation.reach.aim(false) }
+        .Drop => { if s.now == .Hears { let _ = s.ears.ask(.Drop); icon(false); s.now = .Rests; s.bubble.close() } else if s.now == .Asks { s.refuse() } }
+        .None => { if what == .Escape && s.now == .Asks { s.refuse() } }
+    }
+}
+
+/// Says it for so long.
+fn Stays.tell(mut s: Stays, text: str, ms: u64) needs { dictation.reach.Native, std.sys.Clock } { s.bubble.say(Says { text: text.clone() }); s.until = clock_ms() + ms }
+
+fn Stays.hears_ears(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    loop {
+        match move s.ears.told.try_recv() {
+            .Ok(.Words(w)) => if s.now == .Hears && s.c.live && w.len() > 0 { s.bubble.say(Says { text: w.clone() }) }
+            .Ok(.Level(l)) => if s.now == .Hears { s.bubble.hear(l) }
+            .Ok(.Language(_)) => {}
+            .Ok(.Foreign(code)) => if !s.c.never.contains(code) { s.foreign = code.clone() }
+            .Ok(.Trouble(why)) => {
+                icon(false)
+                s.now = .Rests
+                s.hold = dictation.reach.Hold { one_press: s.c.one_press }
+                s.tell(match why {
+                    .NoMicrophone => s.ours.say("Aucun micro ne répond", "No microphone found")
+                    .NotAllowed => s.ours.say("Le micro n'est pas autorisé", "Microphone access is off")
+                    .NoPack => s.ours.say("La langue n'est pas installée", "Language not installed")
+                }, 3500)
+            }
+            .Ok(.Wrote(wrong)) => s.wrote(wrong)
+            .Ok(.Done { words, language }) => s.done(words, language)
+            .Err(_) => return
+        }
+    }
+}
+
+fn Stays.done(mut s: Stays, words: str, language: str) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.now != .Writes { return }
+    if s.foreign.len() > 0 {
+        let t = tongue_of(s.foreign) ?? return
+        s.now = .Asks
+        s.until = clock_ms() + 20000
+        let name = t.name(s.ours)
+        s.stuck = words.clone()
+        s.bubble.say(Says { text: s.ours.say("Tu parles $name ?", "Speaking $name?"), button: "${s.ours.say("Télécharger", "Download")} ${weight(s.foreign)} ${s.ours.say("Mo", "MB")}", cross: true })
+        return
+    }
+    s.now = .Rests
+    if language.len() > 0 && language != s.c.speaks && s.writes(language) { s.c = choices(); s.c.speaks = language.clone(); s.c.save() }
+    let text = s.c.manner_in(s.app).write(words, language, s.c.mends)
+    if text.len() == 0 { s.tell(s.ours.say("Je n'ai rien entendu", "I didn't hear anything"), 1400); return }
+    if s.c.kept != 0 {
+        let now = std.sys.Clock.wall().ns / 1000000000
+        remember(Said { at: now, app: s.app.clone(), text: text.clone(), heard: words.clone(), language: language.clone(), spoken_ms: s.since }, s.c.kept, now)
+    }
+    s.write(text)
+}
+
+/// Something here writes this language.
+fn Stays.writes(s: Stays, code: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if model_of(s.c.model) is .Some(m) { if m.hears(code) && m.here(models_folder()) { return true } }
+    pack_for(code, there()) is .Some(_)
+}
+
+fn Stays.write(mut s: Stays, text: str) needs { dictation.reach.Native, std.sys.Clock } {
+    let now = clock_ms()
+    // A new line, or a space already there, wants no space of ours.
+    let typed = dictation.reach.touched()
+    let spaced = !typed && s.last.0 == s.place && s.place != 0 && now < s.last.1 + 600000
+    s.sent = text.clone()
+    // The drop goes there meanwhile: the words do not wait for it.
+    let _ = s.ears.ask(.Write(if spaced { " $text" } else { text.clone() }, s.place))
+    s.bubble.fly(dictation.reach.aimed())
+}
+fn Stays.wrote(mut s: Stays, wrong: Option<dictation.reach.Refused>) needs { dictation.reach.Native, std.sys.Clock } {
+    let now = clock_ms()
+    let text = s.sent.clone()
+    s.sent = ""
+    if wrong is .None { s.last = (s.place, now); return }
+    // Somebody speaks again: the words are among the dictations.
+    if s.now != .Rests { return }
+    // Nothing is lost: it waits here to be copied.
+    s.stuck = text.clone()
+    s.now = .Asks
+    s.until = now + 15000
+    s.bubble.say(Says { text: text.clone(), button: s.ours.say("Copier", "Copy"), cross: true })
+}
+
+fn Stays.accept(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    if s.now != .Asks { return }
+    if s.foreign.len() == 0 {
+        dictation.reach.copy(s.stuck)
+        s.now = .Rests
+        s.tell(s.ours.say("Copié", "Copied"), 1200)
+        return
+    }
+    let none = std.mem.replace(mut s.fetch, fetch(s.foreign))
+    match move none { .Some(f) => f.end(), .None => {} }
+    s.until = 0
+    if s.fetch is .None { s.now = .Rests; s.failed(); return }
+    s.now = .Fetches
+    s.bubble.say(Says { text: "${s.ours.say("Téléchargement", "Downloading")} 0 %" })
+}
+fn Stays.failed(mut s: Stays) needs { dictation.reach.Native, std.sys.Clock } { s.foreign = ""; s.tell(s.ours.say("Le téléchargement a échoué", "Download failed"), 3500) }
+
+/// "No": the language is not asked about again, and what was heard is written as it is.
+fn Stays.refuse(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.now != .Asks { return }
+    s.now = .Rests
+    s.until = 0
+    if s.foreign.len() == 0 { s.stuck = ""; s.bubble.close(); return }
+    s.c = choices()
+    if !s.c.never.contains(s.foreign) { s.c.never.push(s.foreign.clone()) }
+    s.c.save()
+    s.foreign = ""
+    let words = std.mem.take(mut s.stuck)
+    s.now = .Writes
+    let speaks = s.c.speaks.clone()
+    s.done(words, speaks)
+}
+
+fn Stays.hears_fetch(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let end: Option<bool> = .None
+    if s.fetch is .Some(f) {
+        loop {
+            match move f.news.try_recv() {
+                .Ok(.Going(p)) => s.bubble.say(Says { text: "${s.ours.say("Téléchargement", "Downloading")} ${(p * 100.0).to_u64()} %" })
+                .Ok(.Done) => { end = .Some(true); break }
+                .Ok(.Failed) => { end = .Some(false); break }
+                .Err(_) => break
+            }
+        }
+    }
+    let .Some(good) = end else { return }
+    let old = std.mem.replace(mut s.fetch, .None)
+    match move old { .Some(f) => f.end(), .None => {} }
+    if !good { s.now = .Rests; s.failed(); return }
+    // What was said is written at last, in its language.
+    let code = std.mem.take(mut s.foreign)
+    s.now = .Writes
+    s.bubble.say(Says { text: s.ours.say("Une seconde", "One second") })
+    let _ = s.ears.ask(.Again { language: code, model: s.c.model.clone(), have: there() })
+}
+
+/// What the window says: `quiet` while it takes the keys itself, `loud` after; `again` when the choices changed.
+fn Stays.hears_pane(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let p = match move std.mem.replace(mut s.pane, .None) { .Some(p) => move p, .None => return }
+    let gone = false
+    let some = std.bytes.Bytes.new()
+    match try p.child.read_stdout_within(mut some, 1000000) {
+        .Ok(0) => gone = true
+        .Ok(_) => {}
+        .Err(e) => if e.kind != .TimedOut { gone = true }
+    }
+    p.rest.push(std.text.from_utf8_lossy(some.view_of()))
+    loop {
+        let i = p.rest.find("\n") catch { _ => break }
+        let line = p.rest[..i].clone()
+        p.rest = p.rest[i + 1..].clone()
+        match line {
+            // Two keys that no keyboard has: none is held while the window takes them all.
+            "quiet" => dictation.reach.hold([254u8, 254])
+            "loud" => { s.c = choices(); s.settle() }
+            "again" => { s.c = choices(); s.settle() }
+            "quit" => s.leaves = true
+            // Its reader of our words ends with them.
+            "bye" => p.child.close_stdin()
+            _ => {}
+        }
+    }
+    if !gone { let none = std.mem.replace(mut s.pane, .Some(move p)); shut(move none); return }
+    let Pane { child, .. } = move p
+    let _ = try child.close()
+    s.c = choices()
+    s.settle()
+}
+
+/// The drop of the logo; full of light while it listens. At rest it takes the colour of the bar on a Mac.
+fn icon(hears: bool) needs { dictation.reach.Native } {
+    let wants = dictation.reach.icon_side()
+    // The one that was drawn for this size, or the next one up.
+    let i: u64 = 0
+    while i + 1 < DROPS.len() && DROPS[i].0 < wants { i += 1 }
+    let side = DROPS[i].0
+    let c: [u8; 3] = if hears { [255, 74, 64] } else if std.os.target() == .MacOs { [0, 0, 0] } else { [214, 24, 28] }
+    let px: Vec<u8> = []
+    for a in pixels_of(DROPS[i].1) { for k in c { px.push(k) }; px.push(a) }
+    if px.len() == side * side * 4 { dictation.reach.show_icon(px, side) }
+}
+/// The bytes of a picture of `logo_data.blood`.
+pub fn pixels_of(text: str) -> Vec<u8> { std.compress.gzip.decompress(std.enc.base64_decode_vec(text, .Standard) catch { _ => return [] }, 4 << 20) catch { _ => [] } }

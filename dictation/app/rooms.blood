@@ -1,0 +1,586 @@
+/// The inside, every day: what was said, how it is written, the languages and the settings.
+namespace dictation.app
+
+fn Win.go_home(mut s: Win) needs { dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    s.back = false
+    s.enter(.Home)
+    s.shown.clear()
+    s.pool = Pool {}
+    s.list = .None
+    s.sel = s.c.keys.clone()
+    dictation.reach.hold([254u8, 254])
+    match move std.mem.replace(mut s.ears, .None) { .Some(e) => e.close(), .None => {} }
+    s.now = std.sys.Clock.wall().ns / 1000000000
+    s.build_board()
+    s.bring_near(true)
+    for i in 0..s.board.caps.len() { s.board.caps[i].fill = if s.board.caps[i].near > 0.0 { 1.0 } else { 0.0 } }
+    s.microphones = dictation.sound.names()
+    s.boots = dictation.reach.opens_with_computer()
+    s.read_diary()
+    s.lent = others()
+    s.count_packs()
+}
+/// Dictations go on while the window is open: they are read again when their file changed.
+fn Win.read_diary(mut s: Win) needs { std.sys.Env, std.sys.Fs } {
+    let at = diary_time()
+    if at == s.diary_at && at != 0 { return }
+    s.diary_at = at
+    s.diary = diary()
+}
+
+/// Erases what was asked to go. Its row was drawn once more meanwhile, and knows that it fades.
+fn Win.forget_going(mut s: Win) needs { std.sys.Env, std.sys.Fs } {
+    if s.going == 0 { return }
+    let left: Vec<Said> = []
+    for d in diary() { if d.at != s.going { left.push(d.clone()) } }
+    s.going = 0
+    save_diary(left, s.c.kept, s.now)
+    s.diary_at = 0
+    s.read_diary()
+}
+
+fn Win.on(mut s: Win, move m: Msg) needs { std.os.Libc, dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
+    if m.taps() { s.tap() }
+    match m {
+        .Beat => {}
+        .Press(x, y) => {
+            if s.step == .Open { s.show_board(); s.board.dive = 0.0; s.to_keys(); return }
+            let at = s.board.under(x, y)
+            if s.step == .Key { if at is .Some(k) { s.press_cap(k, true); s.down = [k]; s.clicked(k) } else {} }
+            if s.step == .Speak && at is .Some(_) { s.held(.Down, std.sys.Clock.now() / 1000000) }
+            if s.step == .Home { for k in s.sel.clone() { s.press_cap(k, true) } }
+        }
+        .Lift => {
+            if s.step == .Speak { s.held(.Up, std.sys.Clock.now() / 1000000); return }
+            for i in 0..s.board.caps.len() { let k = s.board.caps[i].code; if s.board.caps[i].down { s.press_cap(k, false) } }
+            s.down.clear()
+        }
+        .Take => s.take()
+        .Cancel => { s.says.push("loud"); let old = std.mem.replace(mut s.fetch, .None); match move old { .Some(f) => f.end(), .None => {} }; s.go_home() }
+        .ToKeys => {
+            if s.step == .Home { s.back = true; s.says.push("quiet") }
+            if s.step == .Speak && s.ears is .Some(e) { e.ask(.Drop) }
+            s.to_keys()
+        }
+        .ToVoice => { s.bring_near(true); s.to_voice(); s.prepare() }
+        .ToTongues => { if s.step == .Home { s.back = true }; s.to_tongues() }
+        .Bring => s.bring()
+        .UseLent => s.use_lent()
+        .Stop => {
+            let old = std.mem.replace(mut s.fetch, .None)
+            match move old { .Some(f) => f.end(), .None => {} }
+            if s.back { s.go_home() } else { s.to_tongues() }
+        }
+        .Again => { s.board.caps.clear(); s.open_first() }
+        .Finish => { s.says.push("loud"); s.room = .Said; s.go_home() }
+        .Tongue(code) => { s.tongue = code.clone(); s.bring() }
+        .Seek(t) => { s.seek = t.clone(); s.fill_offer() }
+        .Go(r) => { s.room = r; s.list = .None; s.raw = 0; s.copied = 0; if r == .Said { s.keys_new = true } }
+        .Look(t) => { s.look = t.clone(); s.most = 60 }
+        .More => s.most += 100
+        .Copy(at) => for d in s.diary { if d.at == at { dictation.reach.copy(if s.raw == at { d.heard } else { d.text }); s.copied = at; s.looked = 0.0 } }
+        .Raw(at) => s.raw = if s.raw == at { 0 } else { at }
+        .Forget(at) => { s.forget_going(); s.going = at }
+        .ForgetAll => { save_diary([], s.c.kept, s.now); s.diary_at = 0; s.read_diary() }
+        .Heard(i, t) => if i < s.c.mends.len() { s.c.mends[i].heard = t.clone(); s.changed() }
+        .Written(i, t) => if i < s.c.mends.len() { s.c.mends[i].written = t.clone(); s.changed() }
+        .AddWord => { s.c.mends.push(Mend {}); s.changed() }
+        .DropWord(i) => if i < s.c.mends.len() { let left: Vec<Mend> = []; for j in 0..s.c.mends.len() { if j != i { left.push(s.c.mends[j].clone()) } }; s.c.mends = left; s.changed() }
+        .Trial(t) => s.trial = t.clone()
+        .AddPlace => {
+            // The app that was dictated in last is the likely one.
+            let name = ""
+            for d in s.diary { if name.len() == 0 && !s.c.places.any({ p => std.text.lower(p.app) == std.text.lower(d.app) }) { name = d.app.clone() } }
+            s.c.places.push(Place { app: name, manner: s.c.manner.clone() })
+            s.changed()
+        }
+        .PlaceName(i, t) => if i < s.c.places.len() { s.c.places[i].app = t.clone(); s.changed() }
+        .TurnPlace(i, f) => if i < s.c.places.len() { s.c.places[i].manner = turned(s.c.places[i].manner, f); s.changed() }
+        .DropPlace(i) => if i < s.c.places.len() { let left: Vec<Place> = []; for j in 0..s.c.places.len() { if j != i { left.push(s.c.places[j].clone()) } }; s.c.places = left; s.changed() }
+        .Turn(f) => {
+            match f {
+                .Live => s.c.live = !s.c.live
+                .Sounds => { s.c.sounds = !s.c.sounds; if s.c.sounds { s.click(true, 1.0) } }
+                .Boot => { dictation.reach.open_with_computer(!s.boots); s.boots = dictation.reach.opens_with_computer(); return }
+                .OnePress => s.c.one_press = !s.c.one_press
+                .Hush => s.c.hush = !s.c.hush
+                .AsHeard => s.c.as_heard = !s.c.as_heard
+                _ => s.c.manner = turned(s.c.manner, f)
+            }
+            if s.step == .Home { s.changed() }
+        }
+        .Show(l) => { s.list = if s.list == l { .None } else { l }; if l == .Microphone { s.microphones = dictation.sound.names() } }
+        .Pick(t) => {
+            match s.list {
+                .Microphone => s.c.microphone = t.clone()
+                .Kept => { s.c.kept = std.num.parse_i64(t) catch { _ => 30 }; save_diary(diary(), s.c.kept, s.now); s.diary_at = 0; s.read_diary() }
+                .Letters => { s.c.letters = t.clone(); s.letters = letters_of(if t.len() > 0 { t.clone() } else { dictation.reach.tongue() }); s.rebuild() }
+                .Board => { s.c.board = t.clone(); s.rebuild() }
+                .None => {}
+            }
+            s.list = .None
+            s.changed()
+        }
+        .UseModel(id) => { s.c.model = id.clone(); s.changed() }
+        .BringModel(id) => {
+            s.got = 0.0
+            s.fetching = ""
+            let old = std.mem.replace(mut s.fetch, fetch_model(id))
+            match move old { .Some(f) => f.end(), .None => {} }
+            s.bringing = id.clone()
+            s.fetch_failed = s.fetch is .None
+        }
+        .KeepModel(path) => {
+            s.got = 0.0
+            s.fetching = ""
+            let old = std.mem.replace(mut s.fetch, keep_model(path))
+            match move old { .Some(f) => f.end(), .None => {} }
+            s.bringing = path.clone()
+            s.fetch_failed = s.fetch is .None
+        }
+        .StopModel => {
+            let old = std.mem.replace(mut s.fetch, .None)
+            match move old { .Some(f) => f.end(), .None => {} }
+            s.bringing = ""
+            s.fetch_failed = false
+        }
+        .Facts(id) => s.opened = if s.opened == id { " " } else { id }
+        .DropModel(id) => { drop_model(id); if s.c.model == id { s.c.model = "" }; s.lent = others(); s.count_packs(); s.changed() }
+        .DropTongue(file) => { for f in [file.clone(), opened(file)] { std.sys.Fs.remove("${models_folder()}/$f") catch { _ => {} } }; s.count_packs(); s.changed() }
+    }
+}
+/// Whether it comes from a button, that is heard.
+fn Msg.taps(m: Msg) -> bool {
+    match m { .Beat => false, .Press(_, _) => false, .Lift => false, .Seek(_) => false, .Look(_) => false, .Heard(_, _) => false, .Written(_, _) => false, .Trial(_) => false, .PlaceName(_, _) => false, .Turn(.Sounds) => false, _ => true }
+}
+fn Win.rebuild(mut s: Win) needs { dictation.reach.Native } { s.build_board(); s.bring_near(true); for i in 0..s.board.caps.len() { if s.board.caps[i].near > 0.0 { s.board.caps[i].fill = 1.0 } } }
+fn turned(m: Manner, f: Flip) -> Manner {
+    let n = m.clone()
+    match f { .Tidy => n.tidy = !n.tidy, .Mend => n.mend = !n.mend, .Small => n.small = !n.small, .NoStop => n.no_stop = !n.no_stop, _ => {} }
+    n
+}
+
+fn draw_window(s: Win, mut v: ui.View<Msg>) {
+    v.key(.Hotkey { id: WAKE }, ui.Mods {}, Msg.Beat)
+    if s.step == .Home { draw_home(s, mut v) } else { draw_first(s, mut v) }
+}
+
+/// On a Mac the window's three buttons are inside, in the first 44 points of its corner.
+fn buttons_inside() -> bool { std.os.target() == .MacOs }
+/// How wide the side with the logo and the rooms is.
+fn side_wide() -> f32 { if buttons_inside() { 220.0 } else { 200.0 } }
+/// How far the notch of the three buttons goes.
+const NOTCH: f32 = 88.0
+
+fn draw_logo(s: Win, mut v: ui.View<Msg>, w: f32) { v.image("logo", ui.Size { w: w, h: w * LOGO.1.to_f32() / LOGO.0.to_f32() }, s.logo) }
+
+/// The corner cut for the three buttons: it opens softly on both edges of the window.
+fn draw_notch(mut v: ui.View<Msg>) {
+    let (deep, soft, turn): (f32, f32, f32) = (44.0, 9.0, 16.0)
+    v.canvas_static("notch", ui.Size { w: NOTCH + soft + 1.0, h: deep + soft + 1.0 }) { mut c =>
+        let edge: Vec<ui.canvas.Pt> = []
+        // Three quarter turns: out of the top edge, round the corner, into the left edge.
+        for (x, y, r, from, way) in [(NOTCH + soft, soft, soft, 4.712389f32, 0.0f32 - 1.0), (NOTCH - turn, deep - turn, turn, 0.0f32, 1.0), (soft, deep + soft, soft, 4.712389f32, 0.0f32 - 1.0)] {
+            for i in 0..13u64 {
+                let a = from + way * i.to_f32() * 0.1308997
+                edge.push(ui.canvas.Pt.new(x + r * std.f32.cos(a), y + r * std.f32.sin(a)))
+            }
+        }
+        let st = ui.canvas.StrokeStyle { width: 1.0, ink: tint(NOTCH_EDGE), caps: 3 }
+        for i in 1..edge.len() { c.tri_solid(ui.canvas.Pt.new(0.0, 0.0), edge[i - 1], edge[i], tint(NOTCH_INK), 0) }
+        for i in 1..edge.len() { c.line(edge[i - 1], edge[i], st) }
+    }
+}
+
+fn draw_home(s: Win, mut v: ui.View<Msg>) {
+    let o = s.ours
+    let wall = v.style(ui.Style { bg: .Some(tint(WALL)) })
+    let side = v.style(ui.Style { bg: .Some(tint(SIDE)) })
+    v.row("home", ui.Box { style: wall, w: .Fill, h: .Fill }) { mut v =>
+        v.col("side", ui.Box { style: side, w: fixed(side_wide()), h: .Fill, pad: ui.Insets { bottom: 18.0 } }) { mut v =>
+            if buttons_inside() {
+                v.stack("name", ui.Box { w: .Fill, h: fixed(66.0) }) { mut v =>
+                    draw_notch(mut v)
+                    v.row("beside", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: NOTCH + 10.0, top: 11.0 } }) { mut v => draw_logo(s, mut v, 110.0) }
+                }
+            } else { v.row("name", ui.Box { w: .Fill, h: fixed(76.0), pad: ui.Insets { left: 20.0, top: 20.0 } }) { mut v => draw_logo(s, mut v, 160.0) } }
+            v.col("rest", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            // What is chosen runs from one to the other like a drop: its head first, then the rest.
+            let at: f32 = match s.room { .Said => 0.0, .Text => 46.0, .Tongues => 92.0, .Model => 138.0, .Tune => 184.0 }
+            let (a, b) = (v.spring("head", at, PULL), v.spring("tail", at, DRAG))
+            let blob = v.style(ui.Style { bg: .Some(tint(CHOSEN)), radius: 12.0 })
+            let red = v.style(ui.Style { bg: .Some(tint(RED)), radius: 2.0 })
+            v.stack("nav", ui.Box { w: .Fill, h: fixed(226.0) }) { mut v =>
+            v.col("under", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: std.f32.max(0.0, std.f32.min(a, b)) } }) { mut v =>
+                let high = 42.0 + std.f32.abs(a - b)
+                v.row("blob", ui.Box { style: blob, w: .Fill, h: fixed(high), align: .Center }) { mut v => v.rect("red", ui.Box { style: red, w: fixed(4.0), h: fixed(high - 22.0) }) }
+            }
+            v.col("items", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            for x in [(Room.Said, Icon.List, o.say("Dictées", "Dictations")), (.Text, .Letters, o.say("Texte", "Text")), (.Tongues, .Globe, o.say("Langues", "Languages")), (.Model, .Voice, o.say("Modèle", "Model")), (.Tune, .Tune, o.say("Réglages", "Settings"))] {
+                let on = s.room == x.0
+                let st = v.style(ui.Style { bg: .Some(none()), hover_bg: .Some(ui.Color.from_rgb(WHITE, if on { 0.0 } else { 0.04 })), pressed_bg: .Some(ui.Color.from_rgb(WHITE, 0.08)), radius: 12.0 })
+                let t = words(mut v, 15.0, STRONG, if on { INK } else { MUTE })
+                v.row(x.2, ui.Box { style: st, w: .Fill, h: fixed(42.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => draw_icon(mut v, "i", x.1, 20.0, if on { GLOW } else { MUTE }); v.text("t", x.2, t) }
+                v.on_click(Msg.Go(x.0))
+            }
+            }
+            }
+            v.space()
+            let low = words(mut v, 13.0, PLAIN, MUTE)
+            v.col("low", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", o.say("Ta voix reste sur cet ordinateur.", "Your voice stays on this computer."), low) }
+            }
+        }
+        v.col("room", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("scroll-${s.room.to_word()}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                // Each comes in softly.
+                let come = v.style(ui.Style { fade_enter: true, enter_dy: 12.0, enter_first: true })
+                v.col("in", ui.Box { style: come, w: .Fill }) { mut v => match s.room { .Said => draw_said(s, mut v), .Text => draw_text(s, mut v), .Tongues => draw_tongues(s, mut v), .Model => draw_models(s, mut v), .Tune => draw_tune(s, mut v) } }
+            }
+        }
+    }
+}
+fn Room.to_word(r: Room) -> str { match r { .Said => "said", .Text => "text", .Tongues => "tongues", .Model => "model", .Tune => "tune" } }
+
+const INSIDE: ui.Insets = ui.Insets { left: 32.0, top: 28.0, right: 32.0, bottom: 40.0 }
+
+fn title(mut v: ui.View<Msg>, text: str) { let t = words(mut v, 26.0, TITLE, INK); v.text("title", text, t); v.describe_heading() }
+fn part(mut v: ui.View<Msg>, key: str, text: str) { let t = words(mut v, 17.0, TITLE, INK); v.col(key, ui.Box { w: .Fill, pad: ui.Insets { top: 26.0, bottom: 6.0 } }) { mut v => v.text("t", text, t); v.describe_heading() } }
+
+// ---- what was said
+
+fn draw_said(s: Win, mut v: ui.View<Msg>) {
+    let o = s.ours
+    let wide = s.w - side_wide()
+    let red = v.style(ui.Style { bg: .Some(tint(0x2a0608)), clip_children: true })
+    v.stack("banner", ui.Box { style: red, w: .Fill, h: fixed(196.0) }) { mut v =>
+        v.image("keys", ui.Size { w: wide, h: 196.0 }, s.keys_image)
+        v.col("words", ui.Box { w: fixed(wide * 0.56), h: .Fill, justify: .Center, gap: 8.0, pad: ui.Insets.xy(32.0, 0.0) }) { mut v =>
+            let big = v.style(ui.Style { font: ui.Font { line_height: 36.0, ..font(28.0, TITLE) }, color: .Some(tint(WHITE)) })
+            let low = words(mut v, 15.0, PLAIN, 0xf0cfcf)
+            let name = s.letters.say(s.c.system(), s.c.keys, o)
+            v.text("a", if s.c.one_press { o.say("Appuie sur $name et parle", "Press $name and speak") } else { o.say("Tiens $name et parle", "Hold $name and speak") }, big)
+            v.text("b", if s.c.one_press { o.say("Appuie encore une fois, et c'est écrit.", "Press again and it's written.") } else { o.say("Relâche, et c'est écrit là où tu es.", "Let go and it's written right where you are.") }, low)
+        }
+        v.col("touch", ui.Box { w: .Fill, h: .Fill }) { mut v => v.space() }
+        v.catches { move e => match e.kind { .Down { .. } => .Send(Msg.Press(e.x, e.y)), .Up { .. } => .Send(Msg.Lift), .Cancel => .Send(Msg.Lift), _ => .Pass } }
+    }
+    v.col("said", ui.Box { w: .Fill, pad: INSIDE }) { mut v =>
+        if s.diary.len() == 0 {
+            let t = words(mut v, 17.0, STRONG, INK)
+            let l = words(mut v, 15.0, PLAIN, MUTE)
+            v.col("none", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(0.0, 24.0) }) { mut v => v.text("a", if s.c.kept == 0 { o.say("Tes dictées ne sont pas gardées", "Your dictations aren't saved") } else { o.say("Tes dictées arriveront ici", "Your dictations will show up here") }, t); v.text("b", o.say("Pour les retrouver, les copier ou les effacer.", "Find them, copy them or delete them."), l) }
+            return
+        }
+        field(mut v, "look", o.say("Chercher dans tes dictées", "Search your dictations"), s.look, .Fill) { move t => Msg.Look(t) }
+        let today = day_of(s.now, s.zone)
+        let last: i64 = 0 - 1
+        let n: u64 = 0
+        let (before_at, twin) = (0i64, 0u64)
+        // One that is erased fades, and the others close up.
+        let moves = v.style(ui.Style { fade_enter: true, animate: true })
+        let goes = v.style(ui.Style { fade_exit: true, animate: true })
+        let q = std.text.lower(s.look.trim())
+        for d in s.diary {
+            if q.len() > 0 && !std.text.lower(d.text).contains(q) && !std.text.lower(d.app).contains(q) { continue }
+            if n >= s.most { soft_button(mut v, "more", o.say("Montrer plus", "Show more"), .More); break }
+            n += 1
+            twin = if d.at == before_at { twin + 1 } else { 0 }
+            before_at = d.at
+            let day = day_of(d.at, s.zone)
+            if day != last { last = day; part(mut v, "day-$day", day_name(day, today, o)) } else { rule(mut v, "rule-${d.at}-$twin") }
+            let raw = s.raw == d.at
+            let text = words(mut v, 16.0, PLAIN, INK)
+            let low = words(mut v, 13.0, PLAIN, MUTE)
+            v.row("d-${d.at}-$twin", ui.Box { style: if s.going == d.at { goes } else { moves }, w: .Fill, gap: 12.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+                v.col("t", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("text", if raw { d.heard } else { d.text }, text)
+                    v.row("low", ui.Box { w: .Fill, h: fixed(20.0), align: .Center, gap: 12.0 }) { mut v =>
+                        let sec = (d.at + s.zone) % 86400
+                        v.text("at", "${two(sec / 3600)}:${two(sec % 3600 / 60)}", low)
+                        if d.app.len() > 0 { v.text("app", d.app, low) }
+                        if d.heard != d.text && d.heard.len() > 0 { let l = v.style(ui.Style { font: font(13.0, STRONG), color: .Some(tint(MUTE)) }); v.text("raw", if raw { o.say("Voir le texte écrit", "See what was written") } else { o.say("Voir ce qui a été entendu", "See what was heard") }, l); v.on_click(Msg.Raw(d.at)) }
+                    }
+                }
+                tool(mut v, "copy", .Copy, if s.copied == d.at { o.say("Copié", "Copied") } else { o.say("Copier", "Copy") }, s.copied == d.at, Msg.Copy(d.at))
+                tool(mut v, "drop", .Bin, o.say("Effacer", "Delete"), false, Msg.Forget(d.at))
+            }
+        }
+        if n == 0 { let l = words(mut v, 15.0, PLAIN, MUTE); v.col("no", ui.Box { w: .Fill, pad: ui.Insets.xy(0.0, 24.0) }) { mut v => v.text("t", o.say("Aucune dictée avec ces mots.", "No dictations match."), l) } }
+    }
+}
+fn day_of(at: i64, zone: i64) -> i64 { (at + zone) / 86400 }
+fn day_name(day: i64, today: i64, o: Ours) -> str {
+    if day == today { return o.say("Aujourd'hui", "Today") }
+    if day + 1 == today { return o.say("Hier", "Yesterday") }
+    // From days since 1970 to a date.
+    let z = day + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u64() - 1
+    let y = yoe + era * 400 + (if m < 2 { 1 } else { 0 })
+    let fr = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+    let en = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    if o == .French { "${if d == 1 { "1er" } else { "$d" }} ${fr[m]} $y" } else { "${en[m]} $d, $y" }
+}
+
+// ---- rows of settings
+
+fn line(mut v: ui.View<Msg>, key: str, name: str, about: str, body: |mut ui.View<Msg>| -> ()) {
+    let t = words(mut v, 15.0, STRONG, INK)
+    let l = words(mut v, 13.0, PLAIN, MUTE)
+    v.row(key, ui.Box { w: .Fill, min_h: 60.0, align: .Center, gap: 20.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+        v.col("w", ui.Box { w: .Fill, gap: 2.0 }) { mut v => v.text("n", name, t); if about.len() > 0 { v.text("a", about, l) } }
+        body(mut v)
+    }
+    rule(mut v, "$key-rule")
+}
+fn on_off(mut v: ui.View<Msg>, key: str, name: str, about: str, on: bool, move msg: Msg) { line(mut v, key, name, about) { mut v => switch(mut v, "s", on, msg.clone()) } }
+/// What was chosen; the others open under it.
+fn choice(s: Win, mut v: ui.View<Msg>, key: str, name: str, about: str, list: List, now: str, all: [(str, str)]) {
+    let open = s.list == list
+    let shown = now.clone()
+    for a in all { if a.0 == now { shown = a.1.clone() } }
+    line(mut v, key, name, about) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(tint(LOW)), hover_bg: .Some(tint(LOW_OVER)), pressed_bg: .Some(tint(EDGE)), radius: 12.0 })
+        let t = words(mut v, 15.0, PLAIN, INK)
+        let turned_ = v.style(ui.Style { rotation: 180.0 * v.spring("$key-open", if open { 1.0 } else { 0.0 }, PULL) })
+        v.row("b", ui.Box { style: st, w: .Hug, h: fixed(40.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v => v.text("t", clipped(shown, 34), t); v.col("turn", ui.Box { style: turned_, w: fixed(18.0), h: fixed(18.0) }) { mut v => draw_icon(mut v, "i", .Down, 18.0, MUTE) } }
+        v.on_click(Msg.Show(list))
+    }
+    if !open { return }
+    let opens = v.style(ui.Style { fade_enter: true, enter_dy: -10.0 })
+    v.col("$key-all", ui.Box { style: opens, w: .Fill, gap: 2.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        for i in 0..all.len() {
+            let on = all[i].0 == now
+            let st = v.style(ui.Style { bg: .Some(if on { tint(CHOSEN) } else { none() }), hover_bg: .Some(tint(LOW)), pressed_bg: .Some(tint(LOW_OVER)), radius: 10.0 })
+            let t = words(mut v, 15.0, if on { STRONG } else { PLAIN }, INK)
+            v.row("o-$i", ui.Box { style: st, w: .Fill, h: fixed(40.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => v.text("t", all[i].1, t); v.space(); if on { draw_icon(mut v, "i", .Tick, 18.0, GLOW) } }
+            v.on_click(Msg.Pick(all[i].0.clone()))
+        }
+    }
+    rule(mut v, "$key-end")
+}
+fn clipped(t: str, most: u64) -> str { if t.char_count() > most { "${t[..byte_at(t, most - 1)]}…" } else { t.clone() } }
+
+// ---- how it is written
+
+fn draw_text(s: Win, mut v: ui.View<Msg>) {
+    let o = s.ours
+    v.col("text", ui.Box { w: .Fill, pad: INSIDE }) { mut v =>
+        title(mut v, o.say("Texte", "Text"))
+        let m = s.c.manner
+        let low = words(mut v, 13.0, PLAIN, MUTE)
+        let after = words(mut v, 16.0, STRONG, INK)
+        let card = v.style(ui.Style { bg: .Some(tint(SIDE)), radius: 16.0 })
+        v.col("try", ui.Box { w: .Fill, pad: ui.Insets { top: 16.0, bottom: 10.0 } }) { mut v =>
+            v.col("card", ui.Box { style: card, w: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }) { mut v =>
+                field(mut v, "f", o.say("Écris ce que tu dirais, pour essayer", "Type what you'd say, to try it"), s.trial, .Fill) { move t => Msg.Trial(t) }
+                let sample = if s.trial.len() > 0 { s.trial.clone() } else { o.say("Euh, je je passe demain matin.", "Um, I'll I'll stop by tomorrow morning.") }
+                let said = (if s.c.as_heard { Manner { tidy: false, mend: false } } else { m.clone() }).write(sample, if s.c.speaks.len() > 0 && s.trial.len() > 0 { s.c.speaks.clone() } else { o.say("fr", "en") }, s.c.mends)
+                v.row("r", ui.Box { w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => draw_icon(mut v, "i", .To, 18.0, GLOW); v.col("t", ui.Box { w: .Fill }) { mut v => v.text("t", said, after) } }
+            }
+        }
+        on_off(mut v, "as", o.say("Tout écrire comme entendu", "Write exactly what I say"), o.say("Aucune correction, dans aucune app.", "No corrections, in any app."), s.c.as_heard, .Turn(.AsHeard))
+        if !s.c.as_heard {
+            on_off(mut v, "tidy", o.say("Enlever les hésitations", "Remove filler words"), o.say("Les « euh » et les mots dits deux fois.", "“Um”, “uh” and repeated words."), m.tidy, .Turn(.Tidy))
+            on_off(mut v, "small", o.say("Tout en minuscules", "All lowercase"), "", m.small, .Turn(.Small))
+            on_off(mut v, "stop", o.say("Sans point à la fin", "No period at the end"), "", m.no_stop, .Turn(.NoStop))
+            part(mut v, "words", o.say("Mots remplacés", "Replacements"))
+            v.text("words-a", o.say("Pour les noms et les mots à toi, que la dictée écrit mal.", "For names and words that come out wrong."), low)
+            for i in 0..s.c.mends.len() {
+                v.row("w-$i", ui.Box { w: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { top: 10.0 } }) { mut v =>
+                    field(mut v, "h", o.say("Entendu", "Heard"), s.c.mends[i].heard, .Fill) { move t => Msg.Heard(i, t) }
+                    draw_icon(mut v, "i", .To, 18.0, MUTE)
+                    field(mut v, "w", o.say("Écrit", "Written"), s.c.mends[i].written, .Fill) { move t => Msg.Written(i, t) }
+                    tool(mut v, "x", .Bin, o.say("Enlever", "Remove"), false, Msg.DropWord(i))
+                }
+            }
+            v.row("add-w", ui.Box { w: .Fill, pad: ui.Insets { top: 14.0 } }) { mut v => soft_button(mut v, "b", o.say("Ajouter un mot", "Add a word"), .AddWord) }
+            part(mut v, "places", o.say("Selon l'app", "Per app"))
+            v.text("places-a", o.say("Une app peut avoir sa propre façon d'écrire, une messagerie par exemple.", "Each app can have its own style, a chat app for example."), low)
+            for i in 0..s.c.places.len() {
+                let p = s.c.places[i].clone()
+                v.col("p-$i", ui.Box { w: .Fill, pad: ui.Insets { top: 12.0 } }) { mut v =>
+                    v.row("n", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v => field(mut v, "f", o.say("Nom de l'app", "App name"), p.app, .Fill) { move t => Msg.PlaceName(i, t) }; tool(mut v, "x", .Bin, o.say("Enlever", "Remove"), false, Msg.DropPlace(i)) }
+                    on_off(mut v, "tidy", o.say("Enlever les hésitations", "Remove filler words"), "", p.manner.tidy, .TurnPlace(i, .Tidy))
+                    on_off(mut v, "mend", o.say("Remplacer mes mots", "Replace my words"), "", p.manner.mend, .TurnPlace(i, .Mend))
+                    on_off(mut v, "small", o.say("Tout en minuscules", "All lowercase"), "", p.manner.small, .TurnPlace(i, .Small))
+                    on_off(mut v, "stop", o.say("Sans point à la fin", "No period at the end"), "", p.manner.no_stop, .TurnPlace(i, .NoStop))
+                }
+            }
+            v.row("add-p", ui.Box { w: .Fill, pad: ui.Insets { top: 14.0 } }) { mut v => soft_button(mut v, "b", o.say("Ajouter une app", "Add an app"), .AddPlace) }
+        }
+    }
+}
+
+// ---- the languages
+
+fn draw_tongues(s: Win, mut v: ui.View<Msg>) {
+    let o = s.ours
+    v.col("tongues", ui.Box { w: .Fill, pad: INSIDE }) { mut v =>
+        title(mut v, o.say("Langues", "Languages"))
+        let low = words(mut v, 15.0, PLAIN, MUTE)
+        v.col("about", ui.Box { w: .Fill, pad: ui.Insets.xy(0.0, 12.0) }) { mut v => v.text("t", o.say("Parle celle que tu veux, elle est reconnue toute seule.", "Speak any of them, it's detected automatically."), low) }
+        for p in s.packs_here { line(mut v, p.0, p.1, "${p.2} ${o.say("Mo", "MB")}") { mut v => if s.packs_here.len() > 1 { tool(mut v, "x", .Bin, o.say("Enlever", "Remove"), false, Msg.DropTongue(p.0.clone())) } } }
+        v.row("add", ui.Box { w: .Fill, pad: ui.Insets { top: 20.0 } }) { mut v => soft_button(mut v, "b", o.say("Ajouter une langue", "Add a language"), .ToTongues) }
+    }
+}
+/// The packs that are here, each with its languages and its weight.
+fn Win.count_packs(mut s: Win) needs { std.sys.Env, std.sys.Fs } {
+    let have = there()
+    let list: Vec<(str, str, u64)> = []
+    for f in have {
+        let names = ""
+        for t in tongues() { if t.files.any({ x => x == f }) { if names.len() > 0 { names.push(", ") }; names.push(t.title(s.ours)) } }
+        if names.len() == 0 { continue }
+        let size: u64 = 0
+        for p in packs() { if p.name == f { size = (p.size + 500000) / 1000000 } }
+        list.push((f.clone(), names, size))
+    }
+    s.packs_here = list
+    s.models_here.clear()
+    let dir = models_folder()
+    for m in models() { if m.here(dir) { s.models_here.push(m.id.clone()) } }
+    for m in s.lent { if m.here(dir) { s.models_here.push(m.id.clone()) } }
+}
+
+// ---- the model that hears
+
+fn draw_models(s: Win, mut v: ui.View<Msg>) {
+    let o = s.ours
+    // What is told of mistakes is told of the language that is spoken.
+    let code = if s.c.speaks.len() > 0 { s.c.speaks.clone() } else { o.say("fr", "en") }
+    let mb = o.say("Mo", "MB")
+    v.col("model", ui.Box { w: .Fill, pad: INSIDE }) { mut v =>
+        title(mut v, o.say("Modèle", "Model"))
+        let low = words(mut v, 15.0, PLAIN, MUTE)
+        v.col("about", ui.Box { w: .Fill, pad: ui.Insets.xy(0.0, 12.0) }) { mut v => v.text("t", o.say("C'est lui qui écoute et qui écrit. Tous travaillent sur cet ordinateur, sans internet.", "It listens and writes. They all run on your computer, offline."), low) }
+        let tiny = [o.say("30 à 40 Mo par langue, ${tongues().len()} langues", "30 to 40 MB a language, ${tongues().len()} languages"), "Telegram, GPL 3.0"]
+        draw_model(s, mut v, "", "TinyASR", "", o.say("Léger et rapide.", "Light and fast."), tiny, wrong_in(TINY_WRONG, code), code, "")
+        let apps = false
+        for m in s.lent { if m.app.len() > 0 && m.app != "Hugging Face" { apps = true } }
+        if s.lent.any({ m => s.models_here.any({ h => h == m.id }) }) {
+            part(mut v, "p1", o.say("Déjà sur ton ordinateur", "Already on your computer"))
+            if apps { v.col("keep", ui.Box { w: .Fill, pad: ui.Insets { bottom: 10.0 } }) { mut v => v.text("t", o.say("Garde ceux que tu veux dans Bloodtype avant de désinstaller l'autre app.", "Keep the ones you want before you uninstall the other app."), low) } }
+            v.col("lent", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                for m in s.lent {
+                    if !s.models_here.any({ h => h == m.id }) { continue }
+                    let from = if m.app.len() > 0 { o.say("Trouvé dans ${m.app}", "Found in ${m.app}") } else { o.say("Gardé dans Bloodtype", "Kept in Bloodtype") }
+                    // Every Whisper but the two smallest takes seconds without a graphics card.
+                    let about = if !m.hears(code) { o.say("$from, sans ta langue.", "$from, without your language.") } else if m.name.starts_with("Whisper") && m.weight() > 150 { o.say("$from, plus lent.", "$from, slower.") } else { "$from." }
+                    draw_model(s, mut v, m.id, m.name, "${m.weight()} $mb", about, facts_of(o, m), if m.hears(code) { wrong_in(m.wrong, code) } else { .None }, code, m.app)
+                }
+            }
+        }
+        part(mut v, "p2", o.say("À télécharger", "To download"))
+        v.col("all", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            for m in models() {
+                // The same model is here already, in the other app or kept from it.
+                if !s.models_here.any({ h => h == m.id }) && s.lent.any({ l => l.name == m.name && s.models_here.any({ h => h == l.id }) }) { continue }
+                let about = if code.len() > 0 && !m.hears(code) { o.say("Il ne connaît pas ta langue.", "Doesn't support your language.") } else { o.say(m.about[0], m.about[1]) }
+                draw_model(s, mut v, m.id, m.name, "${m.weight()} $mb", about, facts_of(o, m), if m.hears(code) { wrong_in(m.wrong, code) } else { .None }, code, "")
+            }
+        }
+        let small = words(mut v, 13.0, PLAIN, MUTE)
+        v.col("note", ui.Box { w: .Fill, pad: ui.Insets { top: 16.0 } }) { mut v => v.text("t", o.say("Une langue que le modèle choisi ne connaît pas est écrite par TinyASR.", "TinyASR handles any language the chosen model doesn't know."), small) }
+    }
+}
+/// What an open card tells besides its mistakes.
+fn facts_of(o: Ours, m: Model) -> Vec<str> {
+    let all: Vec<str> = []
+    if m.knows.len() > 1 { all.push(o.say("${m.knows.len()} langues", "${m.knows.len()} languages")) }
+    if m.holds > 0 { all.push(o.say("${m.holds} Mo de mémoire quand tu parles", "${m.holds} MB of memory while you speak")) }
+    all.push("${m.maker}, ${m.licence}")
+    all
+}
+/// A model: its name and one line. The rest opens under it.
+fn draw_model(s: Win, mut v: ui.View<Msg>, id: str, name: str, weight: str, about: str, facts: [str], wrong: Option<f64>, code: str, app: str) {
+    let o = s.ours
+    let here = id.len() == 0 || s.models_here.any({ m => m == id })
+    let on = s.c.model == id || id.len() == 0 && !s.models_here.any({ m => m == s.c.model })
+    let comes = s.bringing == id && id.len() > 0 && (!here || app.len() > 0)
+    let open = s.opened == id
+    let lit = v.spring("$id-on", if on { 1.0 } else { 0.0 }, PULL)
+    let turn = v.spring("$id-open", if open { 1.0 } else { 0.0 }, PULL)
+    let card = v.style(ui.Style { bg: .Some(tint(blend(SIDE, CHOSEN, lit))), radius: 16.0 })
+    let red = v.style(ui.Style { bg: .Some(tint(RED)), radius: 2.0, opacity: std.f32.clamp(lit, 0.0, 1.0) })
+    let t = words(mut v, 17.0, TITLE, INK)
+    let a = words(mut v, 15.0, PLAIN, INK)
+    let l = words(mut v, 14.0, PLAIN, MUTE)
+    v.col("m-$id", ui.Box { style: card, w: .Fill, pad: ui.Insets { left: 14.0, top: 14.0, right: 12.0, bottom: 14.0 } }) { mut v =>
+        v.row("line", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.rect("mark", ui.Box { style: red, w: fixed(4.0), h: fixed(28.0) })
+            v.col("w", ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+                v.row("n", ui.Box { w: .Fill, align: .End, gap: 10.0 }) { mut v => v.text("t", name, t); if weight.len() > 0 { v.text("kg", weight, l) } }
+                v.text("a", about, l)
+            }
+            if app.len() > 0 && !comes { soft_button(mut v, "keep", o.say("Garder", "Keep"), .KeepModel(id.clone())) }
+            if comes && !s.fetch_failed { soft_button(mut v, "stop", o.say("Arrêter", "Stop"), .StopModel) } else if !here { soft_button(mut v, "get", if comes { o.say("Réessayer", "Try again") } else { o.say("Télécharger", "Download") }, .BringModel(id.clone())) } else if !on { soft_button(mut v, "use", o.say("Utiliser", "Use"), .UseModel(id.clone())) } else { v.row("on", ui.Box { w: .Hug, h: fixed(40.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => draw_icon(mut v, "i", .Tick, 18.0, GLOW); v.text("t", o.say("Utilisé", "In use"), a) } }
+            let turned = v.style(ui.Style { rotation: 180.0 * turn })
+            v.col("more", ui.Box { style: turned, w: fixed(40.0), h: fixed(40.0) }) { mut v => tool(mut v, "b", .Down, if open { o.say("Fermer", "Close") } else { o.say("En savoir plus", "Learn more") }, false, .Facts(id.clone())) }
+        }
+        if comes {
+            let back = v.style(ui.Style { bg: .Some(tint(EDGE)), radius: 4.0, clip_children: true })
+            let full = v.style(ui.Style { bg: .Some(tint(RED)), radius: 4.0 })
+            let at = v.spring("$id-got", s.got, PULL)
+            let all: u64 = if s.lent.any({ m => m.id == id }) { let n: u64 = 0; for m in s.lent { if m.id == id { n = m.weight() } }; n } else if model_of(id) is .Some(m) { m.weight() } else { 0 }
+            v.col("bar", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets { left: 18.0, top: 12.0 } }) { mut v =>
+                v.row("b", ui.Box { style: back, w: fixed(300.0), h: fixed(8.0) }) { mut v => v.rect("full", ui.Box { style: full, w: fixed(300.0 * std.f32.clamp(at, 0.0, 1.0)), h: .Fill }) }
+                v.text("t", if s.fetch_failed && app.len() > 0 { o.say("La copie s'est arrêtée. Il manque peut-être de la place sur le disque.", "Copy stopped. Your disk may be full.") } else if s.fetch_failed { o.say("Le téléchargement s'est arrêté. Ce qui est déjà là est gardé.", "Download stopped. It picks up where it left off.") } else { o.say("${(s.got * all.to_f32()).to_u64()} Mo sur $all, garde cette fenêtre ouverte", "${(s.got * all.to_f32()).to_u64()} MB of $all, keep this window open") }, l)
+            }
+        }
+        if open {
+            let come = v.style(ui.Style { fade_enter: true, enter_dy: -6.0 })
+            v.row("facts", ui.Box { style: come, w: .Fill, align: .End, pad: ui.Insets { left: 18.0, top: 12.0 } }) { mut v =>
+                v.col("w", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                    if wrong is .Some(n) {
+                        let of = match code { "fr" => o.say("en français", "in French"), "es" => o.say("en espagnol", "in Spanish"), _ => o.say("en anglais", "in English") }
+                        let shown = std.text.fmt_f64_fixed(n, 0)
+                        v.text("wrong", o.say("Environ $shown mots faux sur 100 $of", "About $shown wrong words per 100 $of"), l)
+                    }
+                    for i in 0..facts.len() { v.text("f-$i", facts[i], l) }
+                }
+                if here && id.len() > 0 && app.len() == 0 { tool(mut v, "x", .Bin, o.say("Enlever", "Remove"), false, Msg.DropModel(id.clone())) }
+            }
+        }
+    }
+}
+
+// ---- the settings
+
+fn draw_tune(s: Win, mut v: ui.View<Msg>) {
+    let o = s.ours
+    let system = s.c.system()
+    v.col("tune", ui.Box { w: .Fill, pad: INSIDE }) { mut v =>
+        title(mut v, o.say("Réglages", "Settings"))
+        part(mut v, "p1", o.say("Dicter", "Dictate"))
+        line(mut v, "key", o.say("Touche pour parler", "Push-to-talk key"), "") { mut v =>
+            v.row("k", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                for i in 0..s.c.keys.len() { keycap(mut v, "k-$i", s.letters.name_of(system, s.c.keys[i], s.c.keys.len() == 1 && s.c.keys[i] != FN, o), 14.0, RED, DEEP_RED, WHITE) }
+            }
+            soft_button(mut v, "b", o.say("Changer", "Change"), .ToKeys)
+        }
+        on_off(mut v, "press", o.say("Appuyer une fois au lieu de tenir", "Press once instead of holding"), o.say("Une fois pour commencer, une fois pour finir.", "Once to start, once to stop."), s.c.one_press, .Turn(.OnePress))
+        let mics: Vec<(str, str)> = [("", o.say("Celui de l'ordinateur", "System default"))]
+        for m in s.microphones { mics.push((m.clone(), m.clone())) }
+        choice(s, mut v, "mic", o.say("Micro", "Microphone"), "", .Microphone, s.c.microphone, mics)
+        on_off(mut v, "live", o.say("Montrer mes mots pendant que je parle", "Show words while I speak"), "", s.c.live, .Turn(.Live))
+        on_off(mut v, "hush", o.say("Baisser la musique pendant que je parle", "Lower music while I speak"), o.say("Le volume revient tout seul après.", "The volume comes back on its own."), s.c.hush, .Turn(.Hush))
+        part(mut v, "p2", "Bloodtype")
+        let kept_: Vec<(str, str)> = [("7", o.say("7 jours", "7 days")), ("30", o.say("30 jours", "30 days")), ("365", o.say("Un an", "1 year")), ("-1", o.say("Toujours", "Always")), ("0", o.say("Jamais", "Never"))]
+        choice(s, mut v, "kept", o.say("Garder mes dictées", "Keep dictations"), o.say("Sur cet ordinateur seulement.", "Only on this computer."), .Kept, "${s.c.kept}", kept_)
+        on_off(mut v, "boot", o.say("Ouvrir avec l'ordinateur", "Open at login"), match system_here() { .Mac => o.say("Il reste en haut, dans la barre de menus.", "It stays in the menu bar."), _ => o.say("Il reste discret, près de l'horloge.", "It stays out of the way, near the clock.") }, s.boots, .Turn(.Boot))
+        part(mut v, "p3", o.say("Clavier dessiné", "Keyboard shown"))
+        let boards: Vec<(str, str)> = [("", o.say("Celui de cet ordinateur", "Same as this computer")), ("windows", "Windows"), ("mac", "Mac"), ("linux", "Linux")]
+        choice(s, mut v, "board", o.say("Système", "System"), "", .Board, s.c.board, boards)
+        let letters: Vec<(str, str)> = [("", o.say("Celles de cet ordinateur", "Same as this computer"))]
+        for l in all_letters() { letters.push((l.code.clone(), l.name.clone())) }
+        choice(s, mut v, "letters", o.say("Lettres", "Letters"), "", .Letters, s.c.letters, letters)
+        on_off(mut v, "sounds", o.say("Sons", "Sounds"), o.say("Les touches, les boutons et l'ouverture.", "Keys, buttons and the intro."), s.c.sounds, .Turn(.Sounds))
+        line(mut v, "film", o.say("Revoir le premier lancement", "Replay the welcome"), o.say("L'ouverture, ta touche et ta voix.", "The intro, your key and your voice.")) { mut v => soft_button(mut v, "b", o.say("Revoir", "Replay"), .Again) }
+    }
+}

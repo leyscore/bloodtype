@@ -1,0 +1,153 @@
+/// From what was heard to what is written: hesitations and repeated words leave, names are mended, and an app may have its
+/// own manner.
+namespace dictation.app
+
+/// How the words are written.
+@derive(std.Json, Eq)
+pub struct Manner {
+    /// "euh" and words said twice are left out.
+    pub tidy: bool = true
+    /// The person's own words are put right.
+    pub mend: bool = true
+    pub small: bool = false
+    pub no_stop: bool = false
+}
+
+/// The manner of one app, by the name it gives itself.
+@derive(std.Json, Eq)
+pub struct Place { pub app: str = "", pub manner: Manner = Manner {} }
+
+/// The manner to use while `app` is in front.
+pub fn Choices.manner_in(c: Choices, app: str) -> Manner {
+    if c.as_heard { return Manner { tidy: false, mend: false } }
+    let name = std.text.lower(app.trim())
+    if name.len() > 0 { for p in c.places { if std.text.lower(p.app.trim()) == name { return p.manner.clone() } } }
+    c.manner.clone()
+}
+
+pub fn Manner.write(m: Manner, heard: str, language: str, mends: [Mend]) -> str {
+    let s = heard.trim().clone()
+    if m.tidy { s = tidied(s, language) }
+    if m.mend { s = mended(s, mends) }
+    if m.small { s = std.text.lower(s) }
+    if m.no_stop { s = without_stop(s) }
+    s
+}
+
+/// The final stop only. Three dots, "!" and "?" say something.
+fn without_stop(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("。") { return t[..t.len() - 3].clone() }
+    if t.ends_with(".") && !t.ends_with("..") { return t[..t.len() - 1].clone() }
+    t.clone()
+}
+
+/// Sounds that are no word in that language. "um" is a word in Portuguese and German, "eh" in Italian.
+fn hesitations(language: str) -> Vec<str> {
+    match language {
+        "fr" => ["euh", "euhh", "heu", "hum", "hmm"]
+        "en" => ["um", "umm", "uh", "uhh", "uhm", "erm", "hmm"]
+        "de" => ["äh", "ähm", "öh", "öhm", "hmm"]
+        "es" => ["ehh", "ehm", "em", "hmm"]
+        "it" => ["ehm", "uhm", "hmm"]
+        "pt" => ["hã", "ahn", "hum", "hmm"]
+        "nl" => ["uh", "uhm", "ehm", "hmm"]
+        "pl" => ["yyy", "eee", "hmm"]
+        "ru" => ["эм", "эээ", "ээ", "ммм", "хм"]
+        "uk" => ["ем", "еее", "ммм", "хм"]
+        _ => ["hmm"]
+    }
+}
+/// Words that are rightly said twice: "nous nous levons", "had had", "die die", "très très".
+fn may_repeat(word: str, language: str) -> bool {
+    let own: Vec<str> = match language {
+        "fr" => ["nous", "vous", "très", "non", "oui", "bien", "si", "tout", "trop", "plus"]
+        "en" => ["had", "that", "very", "no", "yes", "bye", "really", "so", "do", "is"]
+        "de" => ["die", "der", "das", "sie", "sehr", "nein", "ja", "ihr"]
+        "es" => ["muy", "no", "sí", "nos"]
+        "it" => ["molto", "no", "sì", "piano", "ciao"]
+        "pt" => ["muito", "não", "sim", "nos"]
+        "ru" => ["да", "нет", "очень", "еле"]
+        // Elsewhere nobody here can tell: nothing is taken away.
+        _ => return true
+    }
+    own.contains(word) || digits(word)
+}
+fn digits(w: str) -> bool { for b in std.bytes.of_str(w) { if b < '0' || b > '9' { return false } }; true }
+
+/// A word with the marks that touch it.
+struct Bit { word: str, tail: str, whole: str }
+fn bit(s: str) -> Bit {
+    let end = s.len()
+    while end > 0 {
+        let i = before(s, end)
+        if part_of_word(s, i) { break }
+        end = i
+    }
+    Bit { word: std.text.lower(s[..end]), tail: s[end..].clone(), whole: s.clone() }
+}
+
+fn tidied(s: str, language: str) -> str {
+    let lost = hesitations(language)
+    let out: Vec<Bit> = []
+    let raise = false
+    for line in s.split(" ") {
+        if line.len() == 0 { continue }
+        let b = bit(line)
+        if b.word.len() > 0 && lost.contains(b.word) {
+            // The next word starts the sentence in its place.
+            if starts(out) { raise = true }
+            // A sentence that ended there still ends.
+            if ends(b.tail) && out.len() > 0 {
+                let k = out.len() - 1
+                if !ends(out[k].tail) {
+                    let kept_ = out[k].whole[..out[k].whole.len() - out[k].tail.len()].clone()
+                    out[k].whole = "$kept_${b.tail}"
+                    out[k].tail = b.tail.clone()
+                }
+            }
+            continue
+        }
+        if out.len() > 0 && b.word.len() > 0 {
+            let last = out.len() - 1
+            if out[last].word == b.word && (out[last].tail.len() == 0 || out[last].tail == ",") && !may_repeat(b.word, language) {
+                // The first one keeps its capital, the second one its marks.
+                let kept_ = out[last].whole[..out[last].whole.len() - out[last].tail.len()].clone()
+                out[last].whole = "$kept_${b.tail}"
+                out[last].tail = b.tail.clone()
+                continue
+            }
+        }
+        if raise { b.whole = raised(b.whole); raise = false }
+        out.push(move b)
+    }
+    let text = ""
+    for b in out { if text.len() > 0 { text.push(" ") }; text.push(b.whole) }
+    text
+}
+fn starts(out: [Bit]) -> bool { out.len() == 0 || ends(out[out.len() - 1].tail) }
+fn ends(tail: str) -> bool { tail.contains(".") || tail.contains("!") || tail.contains("?") }
+fn raised(s: str) -> str {
+    if s.len() == 0 { return s.clone() }
+    let n = std.text.decode_char(s, 0).len
+    "${std.text.upper(s[..n])}${s[n..]}"
+}
+
+test "hesitations and words said twice leave, the sentence stays whole" {
+    let m = Manner {}
+    assert m.write("Euh, je je voulais, euh, partir demain euh.", "fr", []) == "Je voulais, partir demain."
+    assert m.write("so um the deploy failed because the the cache key changed", "en", []) == "so the deploy failed because the cache key changed"
+    assert m.write("Nous nous levons très très tôt.", "fr", []) == "Nous nous levons très très tôt."
+    assert m.write("Um dia, um um gato.", "pt", []) == "Um dia, um gato."
+    assert m.write("Appelle le 06 06 12.", "fr", []) == "Appelle le 06 06 12."
+    assert m.write("Fini. Euh, on y va.", "fr", []) == "Fini. On y va."
+    assert m.write("euh", "fr", []) == ""
+}
+test "an app has its own manner, and nothing at all is changed when asked" {
+    let c = Choices { mends: [Mend { heard: "bludtaip", written: "Bloodtype" }], places: [Place { app: "Slack", manner: Manner { small: true, no_stop: true } }] }
+    assert c.manner_in("slack").write("Bludtaip est prêt.", "fr", c.mends) == "bloodtype est prêt"
+    assert c.manner_in("Word").write("Bludtaip est prêt.", "fr", c.mends) == "Bloodtype est prêt."
+    assert c.manner_in("slack").write("On verra...", "fr", c.mends) == "on verra..."
+    c.as_heard = true
+    assert c.manner_in("slack").write("Euh, bludtaip est prêt.", "fr", c.mends) == "Euh, bludtaip est prêt."
+}

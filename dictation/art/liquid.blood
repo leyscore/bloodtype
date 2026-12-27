@@ -1,0 +1,217 @@
+/// One liquid everywhere: the drop of the first launch, the pool around the key that listens, the window it fills, the
+/// bubble at the bottom of the screen. A field says how far each point is from its edge; its height, and the light on it,
+/// come from there.
+namespace dictation.art
+
+@derive(Copy, Eq)
+pub enum Shape {
+    /// A pool around a box, that may fill everything.
+    Pool
+    /// A box that comes out of a surface below.
+    Bubble
+}
+
+@derive(Copy)
+pub struct Ball { pub x: f32, pub y: f32, pub r: f32 }
+
+/// Far above everything: no ceiling, no cut.
+const NOWHERE: f32 = -9999.0
+
+/// In points; `k` pixels each.
+pub struct Liquid {
+    pub shape: Shape = .Pool
+    pub w: f32, pub h: f32, pub k: f32
+    pub time: f32 = 0.0
+    /// The middle of the box, half of its sides, its corners.
+    pub x: f32 = 0.0, pub y: f32 = 0.0, pub hw: f32 = 0.0, pub hh: f32 = 0.0, pub r: f32 = 28.0
+    /// How much of the pool came, how much of everything it fills, how loud the voice is.
+    pub grow: f32 = 0.0, pub flood: f32 = 0.0, pub kick: f32 = 0.0
+    /// A ceiling it hangs from, and where it is cut as it leaves downwards.
+    pub edge: f32 = NOWHERE, pub cut: f32 = NOWHERE
+    /// The surface the bubble comes from.
+    pub base: f32 = 0.0
+    pub balls: Vec<Ball> = []
+    /// How far its arms reach.
+    pub reach: f32 = 1.0
+    /// A voice, drawn in it: how high each bar is on both sides of a line, less than nothing where there is none. The
+    /// middle of the row, and from one bar to the next.
+    pub bars: Vec<f32> = [], pub gx: f32 = 0.0, pub gy: f32 = 0.0, pub gap: f32 = 13.0
+}
+/// Half as wide as a bar is.
+const BAR: f32 = 4.2
+
+/// Its colours: where it is thin, where it is deep.
+const THIN: [f32; 3] = [0.80, 0.030, 0.028]
+const DEEP: [f32; 3] = [0.24, 0.0, 0.010]
+
+fn hash(x: i32, y: i32) -> f32 {
+    let h = (x.wrapping_mul(374761393)).wrapping_add(y.wrapping_mul(668265263))
+    let g = (h ^ (h >> 13)).wrapping_mul(1274126177)
+    ((g ^ (g >> 16)) & 0xffffff).to_f32() / 16777216.0
+}
+fn noise(x: f32, y: f32) -> f32 {
+    let (ix, iy) = (std.f32.floor(x), std.f32.floor(y))
+    let (fx, fy) = (x - ix, y - iy)
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+    let (i, j) = (ix.to_i32(), iy.to_i32())
+    let (a, b, c, d) = (hash(i, j), hash(i + 1, j), hash(i, j + 1), hash(i + 1, j + 1))
+    let (p, q) = (a + (b - a) * ux, c + (d - c) * ux)
+    p + (q - p) * uy
+}
+fn lo(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn hi(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn root(x: f32) -> f32 { std.f32.sqrt(x) }
+/// The two as one, with a soft neck between.
+fn join(a: f32, b: f32, k: f32) -> f32 { let h = hi(k - std.f32.abs(a - b), 0.0) / k; lo(a, b) - h * h * k * 0.25 }
+fn step(a: f32, b: f32, x: f32) -> f32 { let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+fn boxed(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (qx, qy) = (std.f32.abs(x) - w + r, std.f32.abs(y) - h + r)
+    let (ax, ay) = (hi(qx, 0.0), hi(qy, 0.0))
+    root(ax * ax + ay * ay) + lo(hi(qx, qy), 0.0) - r
+}
+
+/// A long box whose corners turn little by little, so that the light on it fades at its ends instead of being cut square.
+/// As short as it is high, it is a round drop.
+fn long(x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let (ax, ay) = (hi(std.f32.abs(x) - w + h, 0.0), std.f32.abs(y))
+    if ax <= 0.0 { return ay - h }
+    let p = 2.0 + std.f32.clamp((w - h) / 40.0, 0.0, 1.0)
+    let m = hi(ax, ay)
+    // Far from it, only that it is far matters.
+    if m > h + 50.0 { return m - h }
+    m * std.f32.pow(std.f32.pow(ax / m, p) + std.f32.pow(ay / m, p), 1.0 / p) - h
+}
+
+/// What does not change from one point to the next.
+struct Still { arms: Vec<Ball> = [] }
+fn Liquid.still(l: Liquid) -> Still {
+    let s = Still {}
+    if l.shape != .Pool || l.grow <= 0.01 || l.flood >= 0.6 { return s }
+    let u = l.hh / 85.0
+    for i in 0..11u64 {
+        let f = i.to_f32()
+        let a = f * 2.399 + std.f32.sin(l.time * 0.4 + f) * 0.25
+        let o = 0.5 + 0.5 * std.f32.sin(l.time * (1.1 + 0.13 * f) + f * 1.7)
+        let (ex, ey) = (std.f32.cos(a), std.f32.sin(a))
+        let edge = lo(lo(l.hw / hi(std.f32.abs(ex), 0.001), l.hh / hi(std.f32.abs(ey), 0.001)), root(l.hw * l.hw + l.hh * l.hh) * 0.88)
+        let far = edge * l.grow + (14.0 + 54.0 * o + l.kick * 22.0) * l.grow * u * l.reach
+        s.arms.push(Ball { x: l.x + ex * far, y: l.y + ey * far, r: (9.0 + 9.0 * std.f32.fract(f * 0.618)) * u * step(0.0, 0.5, l.grow) })
+    }
+    s
+}
+
+fn Liquid.field(l: Liquid, s: Still, x: f32, y: f32) -> f32 {
+    let d: f32 = 10000.0
+    if l.shape == .Bubble {
+        if l.hh > 0.0 { d = long(x - l.x, y - l.y, l.hw, l.hh) - (noise(x / 42.0, y / 42.0 + l.time * 1.3) - 0.5) * l.kick * 9.0 }
+        d = join(d, l.base + 7.0 - y, 46.0)
+    } else {
+        if l.grow + l.flood > 0.002 {
+            let (qx, qy, u) = (x - l.x, y - l.y, l.hh / 85.0)
+            d = boxed(qx, qy, l.hw, l.hh, l.r) + 10.0 - l.grow * 30.0 * u - l.kick * 13.0 * u - l.flood * 1150.0
+            d -= (noise(qx / (46.0 * u), qy / (46.0 * u) + l.time * 0.7) - 0.5) * (l.grow * 26.0 * u + l.flood * 90.0)
+            for b in s.arms { let (ax, ay) = (x - b.x, y - b.y); d = join(d, root(ax * ax + ay * ay) - b.r, 30.0 * u) }
+        }
+        if l.edge > 0.0 - 40.0 { d = join(d, y - l.edge, 40.0) }
+    }
+    if l.bars.len() > 0 && std.f32.abs(y - l.gy) < 90.0 {
+        // Only the bars that are near: a bar, and what runs from one to the next.
+        let n = l.bars.len().to_i32()
+        let near = std.f32.round((x - l.gx) / l.gap + (n - 1).to_f32() / 2.0).to_i32()
+        for j in near - 1..near + 2 {
+            if j < 0 || j >= n { continue }
+            let high = l.bars[j.to_u64()]
+            if high < 0.0 { continue }
+            let (ax, ay) = (x - l.gx - (j.to_f32() - (n - 1).to_f32() / 2.0) * l.gap, hi(std.f32.abs(y - l.gy) - high, 0.0))
+            d = join(d, root(ax * ax + ay * ay) - BAR, 10.4)
+        }
+    }
+    for b in l.balls { if b.r > 0.0 { let (ax, ay) = (x - b.x, y - b.y); d = join(d, root(ax * ax + ay * ay) - b.r, lo(26.0, b.r * 1.7)) } }
+    if l.cut > 0.0 - 400.0 {
+        let r = noise(x / 34.0, 3.0)
+        d = hi(d, l.cut - r * r * r * 150.0 - noise(x / 90.0 + 7.0, 1.0) * 60.0 + std.f32.sin(x / 70.0 + l.time * 3.0) * 7.0 - y)
+    }
+    d
+}
+
+fn wave(px: f32, py: f32, t: f32) -> f32 {
+    let x = px + 26.0 * std.f32.sin(py / 130.0 + t * 0.45)
+    let y = py + 26.0 * std.f32.cos(px / 150.0 - t * 0.38)
+    std.f32.sin(x * 0.0105 + y * 0.0162 + t * 0.75) * 1.1 + std.f32.sin(y * 0.0098 - x * 0.0172 - t * 0.62) * 0.8 + std.f32.sin(x * 0.0061 - y * 0.0247 + t * 0.9) * 0.5
+}
+/// A soft lamp with round ends, seen where it is reflected: with corners, each drop would carry a small square.
+fn lamp(x: f32, y: f32, cx: f32, cy: f32, w: f32, h: f32, s: f32) -> f32 {
+    let r = lo(w, h)
+    1.0 - step(0.0 - s, s, boxed(x - cx, y - cy, w, h, r))
+}
+
+pub struct Picture { pub w: u64 = 0, pub h: u64 = 0, pub px: Vec<u8> = [] }
+
+/// RGBA, multiplied by its alpha. `under`: how strong its shadow is on what is behind.
+pub fn Liquid.paint(l: Liquid, under: f32) -> Picture needs { std.tasks.Tasks } {
+    let (w, h) = (std.f32.ceil(l.w * l.k).to_u64(), std.f32.ceil(l.h * l.k).to_u64())
+    let (gw, gh) = (w + 2, h + 2)
+    let s = l.still()
+    let far = Vec.filled<f32>(gw * gh, 0.0)
+    std.tasks.par_for_chunks_mut(mut far, gw * 8, { i: u64, mut o: [f32] => {
+        for j in 0..o.len() / gw {
+            let y = ((i * 8 + j).to_f32() - 0.5) / l.k
+            for x in 0..gw { o[j * gw + x] = l.field(s, (x.to_f32() - 0.5) / l.k, y) }
+        }
+    } })
+    let bubble = l.shape == .Bubble
+    let high = Vec.filled<f32>(gw * gh, 0.0)
+    std.tasks.par_for_chunks_mut(mut high, gw * 8, { i: u64, mut o: [f32] => {
+        for j in 0..o.len() / gw {
+            let y = ((i * 8 + j).to_f32() - 0.5) / l.k
+            for x in 0..gw {
+                let e = 0.0 - far[(i * 8 + j) * gw + x]
+                if e <= 0.0 { continue }
+                let px = (x.to_f32() - 0.5) / l.k
+                let v = (if bubble { 17.0f32 } else { 16.0f32 }) * (1.0 - std.f32.exp(0.0 - e / (if bubble { 11.0f32 } else { 14.0f32 })))
+                if l.flood < 1.0 && e > 4.0 { v += (noise(px / 58.0 + l.time * 0.16, y / 58.0 + l.time * 0.11) - 0.5) * 3.0 * step(4.0, 30.0, e) * (1.0 - l.flood) }
+                if l.flood > 0.0 { v += wave(px, y, l.time) * l.flood * 17.0 * step(2.0, 60.0, e) }
+                o[j * gw + x] = v
+            }
+        }
+    } })
+    let px = Vec.filled<u8>(w * h * 4, 0)
+    let slope = 1.5 * l.k
+    let drop = (10.0 * l.k).to_u64()
+    std.tasks.par_for_chunks_mut(mut px, w * 32, { i: u64, mut o: [u8] => {
+        for j in 0..o.len() / (w * 4) {
+            let row = i * 8 + j
+            let y = (row.to_f32() + 0.5) / l.k
+            for x in 0..w {
+                let at = (row + 1) * gw + x + 1
+                let d = far[at]
+                // Its edge is as sharp as the picture allows.
+                let a = std.f32.clamp(0.5 - d * l.k, 0.0, 1.0)
+                let to = (j * w + x) * 4
+                let shade = if a < 1.0 && under > 0.0 && row + 1 >= drop { (1.0 - step(0.0 - 8.0, 20.0, far[at - drop * gw])) * under * (1.0 - a) } else { 0.0f32 }
+                if a <= 0.002 { o[to + 3] = (shade * 255.0).to_u8(); continue }
+                let (hx, hy) = ((high[at + 1] - high[at - 1]) * slope, (high[at + gw] - high[at - gw]) * slope)
+                let n = 1.0 / root(hx * hx + hy * hy + 9.0)
+                let (nx, ny, nz) = (0.0 - hx * n, 0.0 - hy * n, 3.0 * n)
+                let e = hi(0.0 - d, 0.0)
+                let deep = step(0.0, if bubble { 20.0f32 } else { 30.0f32 }, e)
+                let px_ = (x.to_f32() + 0.5) / l.k
+                let t = 0.12 + 0.72 * deep - (if l.flood > 0.0 { 0.10 * l.flood * wave(px_, y, l.time) } else { 0.0 })
+                let lit = 0.75 + 0.45 * hi((ny * (0.0 - 0.6) - nx * 0.35 + nz * 0.75) * 0.9756, 0.0)
+                // The light that comes back to the eye.
+                let (vx, vy, vz) = (2.0 * nz * nx, 2.0 * nz * ny, 2.0 * nz * nz - 1.0)
+                let q = 1.0 / (vz + 0.55 + 0.0001)
+                let (ux, uy) = (vx * q, vy * q)
+                let g = lamp(ux, uy, 0.0 - 0.32, 0.0 - 0.74, 0.40, 0.20, 0.10 + l.flood * 0.14) * (0.80 - l.flood * 0.25)
+                if !bubble { g += lamp(ux, uy, 0.52, 0.62, 0.30, 0.05, 0.07) * 0.28 }
+                let r = 1.0 - nz
+                g += r * r * r * 0.30 + l.flood * (0.05 + 0.05 * step(0.0, 0.0 - 0.5, uy))
+                if l.flood > 0.0 { let v = y / l.h; g *= 1.0 - 0.72 * std.f32.clamp(l.flood * (1.0 - step(0.24, 0.40, v) + step(0.76, 0.86, v)), 0.0, 1.0) }
+                for c in 0..3u64 { o[to + c] = (std.f32.clamp((THIN[c] + (DEEP[c] - THIN[c]) * t) * lit + g * (1.0 - 0.18 * (1.0 - THIN[c])), 0.0, 1.0) * a * 255.0 + 0.5).to_u8() }
+                o[to + 3] = (std.f32.clamp(a + shade, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+            }
+        }
+    } })
+    Picture { w, h, px }
+}

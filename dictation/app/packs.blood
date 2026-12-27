@@ -1,0 +1,180 @@
+/// The packs: one a language, or one for a few. A person fetches theirs and no other.
+namespace dictation.app
+
+/// The address names one version of the files, which never changes.
+const SOURCE: str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/7a22af6ecb5b28aab96afb92be6b528b079a4d7d/models/"
+/// What tells a voice from noise, and what tells its language: every language needs them.
+const VAD: str = "silero_vad.onnx.gz"
+const LID: str = "tinylid.bin.gz"
+
+pub struct Tongue { pub code: str, pub files: Vec<str> = [], pub names: Vec<str> = [] }
+
+pub fn tongues() -> Vec<Tongue> {
+    let out: Vec<Tongue> = []
+    for l in SPOKEN.split("\n") {
+        let one = Tongue { code: "" }
+        let i: u64 = 0
+        for x in l.split(" | ") {
+            if i == 0 { one.code = x.trim().clone() } else if i == 1 { for f in x.trim().split(" ") { one.files.push("$f.tzf.gz") } } else { one.names.push(x.trim().clone()) }
+            i += 1
+        }
+        out.push(move one)
+    }
+    out
+}
+pub fn tongue_of(code: str) -> Option<Tongue> { for t in tongues() { if t.code == code { return .Some(t.clone()) } }; .None }
+/// Its name in the middle of a sentence, in the language of the app.
+pub fn Tongue.name(t: Tongue, ours: Ours) -> str { let i: u64 = if ours == .French { 3 } else { 0 }; if i < t.names.len() { t.names[i].clone() } else { t.code.clone() } }
+pub fn Tongue.title(t: Tongue, ours: Ours) -> str {
+    let n = t.name(ours)
+    let d = std.text.decode_char(n, 0)
+    let c: u32 = d.c
+    let up = if c >= 'a' && c <= 'z' || c >= 0xe0 && c <= 0xfe { c - 32 } else { c }
+    "${std.text.from_scalar(up)}${n[d.len..]}"
+}
+
+/// `zipped`: it comes packed, and is kept unpacked. `near`: `from` is a file of this computer.
+struct Pack { name: str, size: u64, sum: str, from: str = SOURCE, zipped: bool = true, near: bool = false }
+fn packs() -> Vec<Pack> {
+    let out: Vec<Pack> = []
+    for l in EAR_FILES.split("\n") {
+        let p: Vec<str> = []
+        for x in l.split(" ") { p.push(x.clone()) }
+        if p.len() == 3 { out.push(Pack { name: p[0].clone(), size: std.num.parse_u64(p[1]) catch { _ => 0 }, sum: p[2].clone() }) }
+    }
+    out
+}
+
+pub fn models_folder() -> str needs { std.sys.Env } { "${own_folder()}/models" }
+/// A file comes packed, and is kept unpacked: it opens a tenth of a second sooner.
+fn opened(name: str) -> str { if name.ends_with(".gz") { name[..name.len() - 3].clone() } else { name.clone() } }
+fn kept_at(dir: str, name: str) -> str needs { std.sys.Fs } { let path = "$dir/${opened(name)}"; let _ = std.sys.Fs.stat(path) catch { _ => return "$dir/$name" }; path }
+/// The files that are there, by the name they come with.
+pub fn there() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in (std.sys.Fs.list(models_folder()) catch { _ => return out }) { let name = if f.name.ends_with(".gz") { f.name.clone() } else { "${f.name}.gz" }; if packs().any({ p => p.name == name }) && !out.contains(name) { out.push(name) } }
+    out
+}
+/// The file here that knows this language.
+pub fn pack_for(code: str, have: [str]) -> Option<str> { for f in tongue_of(code)?.files { if have.any({ h => h == f }) { return .Some(f.clone()) } }; .None }
+/// The languages that can be spoken with what is here.
+pub fn heard_here(have: [str]) -> Vec<str> { let out: Vec<str> = []; for t in tongues() { if t.files.any({ f => have.any({ h => h == f }) }) { out.push(t.code.clone()) } }; out }
+
+/// What is still to fetch to hear it; for no language, what is needed to tell which one is spoken.
+fn missing(code: str, have: [str]) -> Vec<Pack> {
+    let want: Vec<str> = [VAD.clone(), LID.clone()]
+    if tongue_of(code) is .Some(t) { if pack_for(code, have) is .None { want.push(t.files[0].clone()) } }
+    let out: Vec<Pack> = []
+    for p in packs() { if want.contains(p.name) && !have.any({ h => h == p.name }) { out.push(p.clone()) } }
+    out
+}
+/// Its weight in megabytes, as it is told.
+pub fn weight(code: str) -> u64 { let t = tongue_of(code) ?? return 0; for p in packs() { if p.name == t.files[0] { return (p.size + 500000) / 1000000 } }; 0 }
+
+/// What a download says of itself.
+@derive(Copy, Eq, Show)
+pub enum Fetching { Going(f32), Done, Failed }
+
+pub linear struct Fetch { pub news: std.sync.Channel<Fetching>, stop: std.sync.Channel<bool>, thread: std.sys.Thread<()> }
+linear struct Errand { curl: str, files: Vec<Pack>, dir: str, news: std.sync.Sink<Fetching>, stop: std.sync.Receiver<bool> }
+
+/// Fetches a language in the background.
+pub fn fetch(code: str) -> Option<Fetch> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } { fetch_files(missing(code, there())) }
+fn fetch_files(files: Vec<Pack>) -> Option<Fetch> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let dir = models_folder()
+    let curl = std.sys.which("curl", .AllowScripts) ?? return .None
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
+    let news = std.sync.Channel.unbounded<Fetching>()
+    let stop = std.sync.Channel.new<bool>(1)
+    let hear = stop.with_receiver { r => r.share() }
+    match std.sys.Thread.spawn(Errand { curl, files: files.clone(), dir, news: news.sink(), stop: move hear }, std.sys.Thread.Options { name: .Some("download") }, run_errand) {
+        .Ok(thread) => .Some(Fetch { news: move news, stop: move stop, thread: move thread })
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Errand { news: sink, stop: ear, .. } = move arg
+            sink.release()
+            ear.release()
+            news.release()
+            stop.release()
+            .None
+        }
+    }
+}
+pub fn Fetch.end(move f: Fetch) {
+    let Fetch { news, stop, thread } = move f
+    let _ = stop.try_send(true)
+    thread.join()
+    news.release()
+    stop.release()
+}
+
+fn run_errand(move e: Errand) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Errand { curl, files, dir, news, stop } = move e
+    let _ = news.send(if bring(curl, files, dir, news, stop) { .Done } else { .Failed })
+    news.release()
+    stop.release()
+}
+
+/// With the `curl` that every system has, one file after the other; each is kept once its sum is right.
+fn bring(curl: str, files: Vec<Pack>, dir: str, news: std.sync.Sink<Fetching>, stop: std.sync.Receiver<bool>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let all: u64 = 0
+    for f in files { all += f.size }
+    let before_: u64 = 0
+    for f in files {
+        let part = "$dir/${f.name}.part"
+        if f.near {
+            if !take_in(f.from, part, f.size, stop, news) { return false }
+            std.sys.Fs.rename(part, "$dir/${f.name}") catch { _ => return false }
+            continue
+        }
+        let c = std.sys.command(curl)
+        // `--continue-at -`: what came before the connection was lost is not fetched twice.
+        c.args = ["--disable", "--location", "--fail", "--silent", "--retry", "4", "--proto", "=https", "--continue-at", "-", "--output", part.clone(), "${f.from}${f.name}"]
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) catch { _ => return false }
+        child.close_stdin()
+        let none = std.bytes.Bytes.new()
+        loop {
+            if !(stop.try_recv() is .Err(.Empty)) { child.abort(); return false }
+            let n = child.read_stdout_within(mut none, 100000000) catch { e => { if e.kind is .TimedOut { 1 } else { 0 } } }
+            if n == 0 { break }
+            let got = (std.sys.Fs.lstat(part) catch { _ => continue }).len
+            let _ = news.send(.Going((before_ + got).to_f32() / all.to_f32()))
+        }
+        let _ = try child.close()
+        if sum_of(part) != f.sum { if (std.sys.Fs.stat(part) catch { _ => return false }).len >= f.size { std.sys.Fs.remove(part) catch { _ => {} } }; return false }
+        if f.zipped {
+            let open = std.compress.gzip.decompress(std.sys.Fs.read(part) catch { _ => return false }, 256 << 20) catch { _ => return false }
+            std.sys.Fs.write_atomic("$dir/${opened(f.name)}", open) catch { _ => return false }
+            std.sys.Fs.remove(part) catch { _ => {} }
+        } else { std.sys.Fs.rename(part, "$dir/${f.name}") catch { _ => return false } }
+        before_ += f.size
+    }
+    true
+}
+
+/// The sum of a file, read a little at a time: some weigh half a gigabyte.
+fn sum_of(path: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return "" }
+    let h = std.crypto.Sha256.new()
+    let at: u64 = 0
+    let good = true
+    loop {
+        let some = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd, at, 1 << 20, mut some) catch { _ => { good = false; 0 } }
+        if n == 0 { break }
+        h.update(some.view_of()[..n])
+        at += n
+    }
+    std.sys.Fs.close(move fd) catch { _ => {} }
+    if good { std.text.to_hex(h.finish().to_vec()) } else { "" }
+}
+
+test "a language is found with its pack" {
+    assert pack_for("fr", ["fr-de.tzf.gz"]) == .Some("fr-de.tzf.gz")
+    assert pack_for("fr", ["am.tzf.gz"]) == .None
+    assert weight("fr") == 32
+    assert missing("fr", []).len() == 3
+    assert missing("fr", ["fr-de.tzf.gz", "silero_vad.onnx.gz"]).len() == 1
+    assert missing("", []).len() == 2
+    assert (tongue_of("fr") ?? Tongue { code: "" }).title(.French) == "Français"
+}

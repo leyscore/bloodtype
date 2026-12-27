@@ -1,0 +1,196 @@
+/// The models that other dictation apps have already fetched. They are heard from where they are: nothing is changed there,
+/// and nothing is fetched twice. A person can also keep one here, so that the other app can go.
+///
+/// Only these folders are looked at, never the closed one of an app from a store, which the Mac would ask the person about.
+/// Models made for Apple's own chips (`.mlmodelc`, as Superwhisper has them) cannot be read here.
+namespace dictation.app
+
+struct Folder { app: str, path: str }
+
+fn var(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").replace("\\", "/") }
+
+fn folders() -> Vec<Folder> needs { std.sys.Env } {
+    let home = var("HOME")
+    match std.os.target() {
+        .MacOs => {
+            let support = "$home/Library/Application Support"
+            [Folder { app: "Handy", path: "$support/com.pais.handy/models" }, Folder { app: "Hex", path: "$support/hex/models" }, Folder { app: "MacWhisper", path: "$support/MacWhisper/Models" }, Folder { app: "VoiceInk", path: "$support/com.prakashjoshipax.VoiceInk/WhisperModels" }, Folder { app: "Buzz", path: "$home/Library/Caches/Buzz" }, Folder { app: "OpenWhispr", path: "$home/.cache/openwhispr/whisper-models" }]
+        }
+        .Windows => [Folder { app: "Handy", path: "${var("APPDATA")}/com.pais.handy/models" }, Folder { app: "Buzz", path: "${var("LOCALAPPDATA")}/Buzz/Buzz/Cache" }, Folder { app: "OpenWhispr", path: "${var("USERPROFILE")}/.cache/openwhispr/whisper-models" }]
+        _ => {
+            let data = var("XDG_DATA_HOME")
+            if data.len() == 0 { data = "$home/.local/share" }
+            let cache = cache_folder()
+            [Folder { app: "Handy", path: "$data/com.pais.handy/models" }, Folder { app: "Buzz", path: "$cache/Buzz" }, Folder { app: "OpenWhispr", path: "$cache/openwhispr/whisper-models" }]
+        }
+    }
+}
+fn cache_folder() -> str needs { std.sys.Env } {
+    let cache = var("XDG_CACHE_HOME")
+    if cache.len() > 0 { cache } else if std.os.target() == .Windows { "${var("USERPROFILE")}/.cache" } else { "${var("HOME")}/.cache" }
+}
+/// Where the tools of Hugging Face, and Handy with them, put what they fetch.
+fn hub() -> str needs { std.sys.Env } {
+    let one = var("HF_HUB_CACHE")
+    if one.len() > 0 { return one }
+    let home = var("HF_HOME")
+    if home.len() > 0 { "$home/hub" } else { "${cache_folder()}/huggingface/hub" }
+}
+
+/// The ways of writing numbers that were tried here from end to end; more of them for the Parakeet models.
+const READ: [str; 4] = ["Q4_K_M", "Q8_0", "Q6_K", "F16"]
+/// What GGUF files call a model, how the one of ours that knows the same languages is called, and its name.
+const FAMILIES: [(str, str, str); 9] = [
+    ("parakeet-tdt-0.6b-v3", "parakeet-v3", "Parakeet v3"), ("parakeet-tdt-0.6b-v2", "parakeet-v2", "Parakeet v2"), ("parakeet-ultra", "parakeet-ultra", "Parakeet Ultra"), ("canary-1b-v2", "canary-1b-v2", "Canary 1B v2")
+    ("whisper-base", "whisper-base", "Whisper base"), ("whisper-small", "whisper-small", "Whisper small"), ("whisper-medium", "", "Whisper medium"), ("whisper-large-v3-turbo", "", "Whisper large v3 turbo"), ("whisper-large-v3", "", "Whisper large v3")
+]
+/// Those of whisper.cpp, `ggml-<model>.bin`, which MacWhisper calls `ggml-model-whisper-<model>.bin`. "": measured by nobody here.
+const WHISPERS: [(str, str); 8] = [("tiny", ""), ("base", "whisper-base"), ("small", "whisper-small"), ("medium", ""), ("large-v2", ""), ("large-v3-turbo", ""), ("large-v3", ""), ("turbo", "")]
+/// How their numbers are written: nothing is said of the usual way.
+const BINS: [str; 4] = ["-q5_0", "-q5_1", "-q8_0", "-q4_1"]
+
+/// The model in this file, by its name only. `.None`: not one that can be heard here.
+fn known_file(path: str) -> Option<Model> {
+    let parts = path.split("/")
+    let file = parts[parts.len() - 1].clone()
+    if file.ends_with(".bin") { return known_bin(path, file) }
+    if !file.ends_with(".gguf") { return .None }
+    let name = file[..file.len() - 5].clone()
+    let kind = ""
+    for k in READ { if name.ends_with("-$k") { kind = k.clone() } }
+    if kind.len() == 0 || (kind == "Q6_K" || kind == "F16") && !name.starts_with("parakeet-") { return .None }
+    let base = name[..name.len() - kind.len() - 1].clone()
+    for f in FAMILIES { if f.0 == base { return like(f.1, f.2, path, file) } }
+    .None
+}
+fn known_bin(path: str, file: str) -> Option<Model> {
+    let name = file[..file.len() - 4].clone()
+    for start in ["ggml-model-whisper-", "ggml-", "whisper-"] { if name.starts_with(start) { name = name[start.len()..].clone(); break } }
+    for b in BINS { if name.ends_with(b) { name = name[..name.len() - b.len()].clone(); break } }
+    let english = name.ends_with(".en")
+    if english { name = name[..name.len() - 3].clone() }
+    for w in WHISPERS {
+        if w.0 != name { continue }
+        let m = like(if english { "" } else { w.1 }, "Whisper ${name.replace("large-v3-turbo", "large v3 turbo").replace("large-v", "large v")}${if english { ".en" } else { "" }}", path, file)?
+        if english { m.knows = ["en"] }
+        return .Some(m)
+    }
+    .None
+}
+/// The model at `path`, with what is known of ours called `id`: a Whisper when that is "", of which nothing was measured.
+fn like(id: str, name: str, path: str, file: str) -> Option<Model> {
+    let m = model_of(if id.len() > 0 { id } else { "whisper-small" })?
+    let same = m.file == file
+    .Some(Model {
+        id: path.clone(), name: name.clone(), maker: m.maker.clone(), licence: m.licence.clone(), from: "", file: file.clone(), size: if same { m.size } else { 0 }, sum: "", knows: m.knows.clone(), told: m.told
+        wrong: if id.len() > 0 { m.wrong.clone() } else { [] }, holds: if same { m.holds } else { 0 }, takes_ms: 0, about: ["", ""], path: path.clone()
+    })
+}
+
+/// Below this, a file is a trial, or one that is still coming.
+const LEAST: u64 = 30000000
+
+/// How much a file weighs, or the one that it is a sign to; 0 when there is none.
+fn weight_of(path: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return 0 }).len }
+/// All that it speaks of is in it.
+fn whole(path: str) -> bool needs { std.sys.Fs } {
+    let b = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    let good = try { let v = b.view_of(); (if ears.ggml.known(v) { ears.ggml.parse(v)? } else { ears.gguf.Gguf.parse(v)? }).whole(v) } catch { _ => false }
+    b.close() catch { _ => {} }
+    good
+}
+
+fn look_at(path: str, app: str, mut out: Vec<Model>) needs { std.sys.Fs } {
+    let m = known_file(path) ?? return
+    let size = weight_of(path)
+    if size < LEAST || m.size > 0 && size != m.size || out.any({ o => o.file == m.file }) || !whole(path) { return }
+    m.size = size
+    m.app = app.clone()
+    out.push(m)
+}
+/// Apps keep them a level or two down, by maker or by model.
+fn look_in(dir: str, app: str, deep: u64, mut out: Vec<Model>) needs { std.sys.Fs } {
+    for f in (std.sys.Fs.list(dir) catch { _ => return }) {
+        if f.name.starts_with(".") { continue }
+        if f.kind is .Dir { if deep > 0 { look_in("$dir/${f.name}", app, deep - 1, mut out) } } else { look_at("$dir/${f.name}", app, mut out) }
+    }
+}
+
+/// Those kept here first, that did not come by our own list; then those of the other apps.
+pub fn others() -> Vec<Model> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Model> = []
+    let ours: Vec<Model> = []
+    look_in(models_folder(), "", 0, mut ours)
+    // Those of our own list are shown with it.
+    for m in ours { if !models().any({ o => o.file == m.file }) { out.push(m.clone()) } }
+    let near: Vec<Model> = []
+    for f in folders() { look_in(f.path, f.app, 2, mut near) }
+    let hub_ = hub()
+    // Handy fetches its models there since it reads this kind of file.
+    let handy = folders().any({ f => f.app == "Handy" && has(f.path) })
+    for d in (std.sys.Fs.list(hub_) catch { _ => [] }) {
+        if d.name.starts_with("models--") { look_in("$hub_/${d.name}/snapshots", if handy && d.name.starts_with("models--handy-computer--") { "Handy" } else { "Hugging Face" }, 1, mut near) }
+    }
+    // What was kept here is not lent any more.
+    for m in near { if !ours.any({ o => o.file == m.file }) { out.push(m.clone()) } }
+    out
+}
+fn has(path: str) -> bool needs { std.sys.Fs } { let _ = std.sys.Fs.stat(path) catch { _ => return false }; true }
+
+/// How the choice of it is written once it is kept here.
+fn kept_id(path: str) -> str needs { std.sys.Env } {
+    let m = known_file(path) ?? return ""
+    for o in models() { if o.file == m.file { return o.id.clone() } }
+    "${models_folder()}/${m.file}"
+}
+/// Keeps it here: a second name for the same file where the disk can, which takes no more room and stays when the other goes;
+/// a copy otherwise.
+pub fn keep_model(path: str) -> Option<Fetch> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let m = known_file(path)?
+    let size = weight_of(path)
+    let files = missing("", there())
+    files.push(Pack { name: m.file.clone(), size, sum: "", from: path.clone(), zipped: false, near: true })
+    fetch_files(files)
+}
+
+/// `part` becomes the file at `from`. `told` hears how much of it is there, and answers whether to go on.
+fn take_in(from: str, part: str, size: u64, stop: std.sync.Receiver<bool>, news: std.sync.Sink<Fetching>) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(part) catch { _ => {} }
+    // What the name leads to, not the name: some are only signs to it.
+    let real = std.sys.Fs.resolve(from) catch { _ => from.clone() }
+    let linked = true
+    std.sys.Fs.link_os(std.path.OsPath.from_str(real), std.path.OsPath.from_str(part)) catch { _ => { linked = false } }
+    if linked { return true }
+    let good = copied(real, part, size, stop, news)
+    if !good { std.sys.Fs.remove(part) catch { _ => {} } }
+    good
+}
+fn copied(from: str, to: str, size: u64, stop: std.sync.Receiver<bool>, news: std.sync.Sink<Fetching>) -> bool needs { std.sys.Fs } {
+    let a = std.sys.Fs.open(from, .Read) catch { _ => return false }
+    let b = std.sys.Fs.open(to, .CreateNew) catch { _ => { std.sys.Fs.close(move a) catch { _ => {} }; return false } }
+    let at: u64 = 0
+    let good = true
+    while good && at < size {
+        if !(stop.try_recv() is .Err(.Empty)) { good = false; break }
+        let some = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(a, at, 4 << 20, mut some) catch { _ => 0 }
+        if n == 0 { good = false; break }
+        std.sys.Fs.write_all(b, some.view_of()[..n]) catch { _ => { good = false } }
+        at += n
+        let _ = news.send(.Going(at.to_f32() / size.to_f32()))
+    }
+    std.sys.Fs.close(move a) catch { _ => {} }
+    std.sys.Fs.close(move b) catch { _ => { good = false } }
+    good && at == size
+}
+
+test "a file of another app is known by its name" {
+    let m = known_file("/x/hub/snapshots/1/parakeet-tdt-0.6b-v3-Q8_0.gguf") ?? return
+    assert m.name == "Parakeet v3" && m.hears("fr") && m.id == "/x/hub/snapshots/1/parakeet-tdt-0.6b-v3-Q8_0.gguf" && m.size == 0
+    assert (known_file("C:/a/parakeet-tdt-0.6b-v3-Q4_K_M.gguf") ?? return).size > 400000000
+    let b = known_file("/x/Buzz/ggml-base.en-q5_1.bin") ?? return
+    assert b.name == "Whisper base.en" && b.hears("en") && !b.hears("fr")
+    let t = known_file("/x/ggml-model-whisper-large-v3-turbo.bin") ?? return
+    assert t.name == "Whisper large v3 turbo" && t.hears("fr") && wrong_in(t.wrong, "fr") is .None
+    for no in ["/x/ggml-silero-v5.bin", "/x/pytorch_model.bin", ".bin", "/x/whisper-small-Q6_K.gguf", "/x/parakeet-tdt-0.6b-v3-Q3.gguf", "/x/parakeet-tdt-0.6b-v3-Q8_0.gguf.partial", "/x/llama-Q8_0.gguf", "", "/"] { assert known_file(no) is .None }
+}

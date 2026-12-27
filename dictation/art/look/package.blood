@@ -1,0 +1,2 @@
+/// `dictation.art.look`: draws the pictures to files, to look at them and to time them.
+Package { name: "dictation.art.look", entry: "dictation.art.look.main", caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler], deps: [Dep { name: "dictation.art", caps: [.Scheduler] }] }
