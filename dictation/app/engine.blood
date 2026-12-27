@@ -255,10 +255,16 @@ fn Voicing.question(mut v: Voicing, questions: std.sync.Channel<Question>, last:
 fn Voicing.found(mut v: Voicing, n: u64, what: Option<(str, f32)>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
     if n != v.n { return }
     v.asking = false
-    let .Some((code, sure)) = what else { return }
+    let .Some((found, sure)) = what else { return }
+    let code = found.clone()
     // Only the last question is answered with less than this.
-    v.unsure = sure < 0.5
-    if v.unsure { return }
+    v.unsure = sure < (if v.language.len() > 0 && !v.ready() { 0.8 } else { 0.5 })
+    if v.unsure {
+        // The person's own language is the likeliest then: only its pack is missing.
+        if v.language.len() == 0 { return }
+        v.unsure = false
+        code = v.language.clone()
+    }
     v.spoken = code.clone()
     tell(.Language, code)
     if code == v.language && v.ready() { return }
