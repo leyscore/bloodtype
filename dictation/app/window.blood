@@ -35,6 +35,7 @@ enum Msg {
     DropTongue(str)
     UseModel(str), BringModel(str), KeepModel(str), UseLent, DropModel(str), StopModel, Facts(str)
     Show(List), Pick(str), More
+    Allow, CopyLog
 }
 
 linear struct Win {
@@ -73,6 +74,8 @@ linear struct Win {
     /// Those that other apps fetched, and those kept from them.
     lent: Vec<Model>, lent_at: u64
     hears: bool, waits: bool
+    /// Whether the key is heard in the other apps too.
+    allowed: bool
     foreign: str, phrase: str, tongue: str, seek: str
     room: Room, list: List, look: str, raw: i64, copied: i64, going: i64
     diary: Vec<Said>, diary_at: i64, looked: f32, most: u64
@@ -129,11 +132,12 @@ pub fn window(page: str) -> u8 needs { dictation.reach.Native, dictation.sound.N
         letters: letters_of(if c.letters.len() > 0 { c.letters } else { dictation.reach.tongue() })
         c, ours, step: .Home, back: false, t: 0.0, all: 0.0, w: 900.0, h: 600.0, k: 1.0, head: "", sub: "", n: 0, signs: [], shown: [], worth: .More, sel: [], down: []
         board: dictation.art.Keyboard { room: dictation.art.room() }, board_at: 0.0, keys_picture: dictation.art.Picture {}, keys_image: ui.ImageId.none(), keys_new: false, keys_part: [], keys_k: 0.0
-        pool: Pool {}, pool_image: ui.ImageId.none(), pool_new: false, logo: ui.ImageId.none(), white_logo: ui.ImageId.none(), hold: dictation.reach.Hold {}, ears: .None, fetch: .None, got: 0.0, fetching: "", fetch_failed: false, basics: false, bringing: "", opened: " ", models_here: [], lent: [], lent_at: 0, hears: false, waits: false
+        pool: Pool {}, pool_image: ui.ImageId.none(), pool_new: false, logo: ui.ImageId.none(), white_logo: ui.ImageId.none(), hold: dictation.reach.Hold {}, ears: .None, fetch: .None, got: 0.0, fetching: "", fetch_failed: false, basics: false, bringing: "", opened: " ", models_here: [], lent: [], lent_at: 0, hears: false, waits: false, allowed: true
         foreign: "", phrase: "", tongue: "", seek: "", room: page_of(page), list: .None, look: "", raw: 0, copied: 0, going: 0, diary: [], diary_at: 0, looked: 0.0, most: 60, offer_list: [], packs_here: [], zone: dictation.reach.zone(), trial: "", microphones: [], boots: false, now: 0, taps: 7, waves: [], coming: [], wave_at: 0.0, graph: 0.0, dropped: 0.0, known: -1.0, heard_in: "", leaves: false, says: []
     }
     s.sel = s.c.keys.clone()
     if first { s.open_first() } else { s.go_home() }
+    s.allowed = dictation.reach.allowed()
     let scene = ui.Scene.new<Msg>(900.0, 600.0)
     let last = std.sys.Clock.now()
     let was_seen = false
@@ -372,6 +376,8 @@ fn Win.beat(mut s: Win, dt: f32) -> bool needs { std.os.Libc, dictation.reach.Na
     let before_ = s.t
     s.t += dt
     s.now = std.sys.Clock.wall().ns / 1000000000
+    // It is given elsewhere, meanwhile.
+    if (before_ * 2.0).to_u64() != (s.t * 2.0).to_u64() { s.allowed = dictation.reach.allowed() }
     if s.step != .Home || s.fetch is .Some(_) { s.hears_keys(); s.hears_ears(); s.hears_fetch() }
     if s.step == .Home {
         s.forget_going()

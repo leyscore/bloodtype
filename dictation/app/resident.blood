@@ -33,6 +33,9 @@ linear struct Stays {
     /// Where and when the last words were written: the next ones begin after a space.
     last: (u64, u64)
     leaves: bool
+    /// What the log said last of the keys.
+    noted: str
+    loudest: f32
 }
 
 fn clock_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
@@ -49,8 +52,9 @@ pub fn stay(quiet: bool) -> u8 needs { dictation.reach.Native, dictation.sound.N
     let .Some(ears) = open_ears() else { dictation.reach.end(); return 1 }
     let s = Stays {
         ears: move ears, fetch: .None, pane: .None, c: choices(), ours: ours_of(dictation.reach.tongue()), hold: dictation.reach.Hold {}, bubble: Bubble {}
-        now: .Rests, until: 0, place: 0, app: "", since: 0, foreign: "", stuck: "", sent: "", last: (0, 0), leaves: false
+        now: .Rests, until: 0, place: 0, app: "", since: 0, foreign: "", stuck: "", sent: "", last: (0, 0), leaves: false, noted: "", loudest: 0.0
     }
+    note_down("started, $VERSION on ${system_name()}")
     s.settle()
     icon(false)
     if s.c.keys.len() == 0 || !quiet && s.c.keys.len() > 0 { s.window("") }
@@ -67,6 +71,7 @@ pub fn stay(quiet: bool) -> u8 needs { dictation.reach.Native, dictation.sound.N
         if s.bubble.lives() { s.bubble.step((t - frame).to_f32() / 1000.0) }
         frame = t
     }
+    note_down("left")
     s.leave()
     0
 }
@@ -80,11 +85,13 @@ fn Stays.leave(move s: Stays) needs { dictation.reach.Native, std.sys.Process } 
 }
 
 /// The keys and the menu follow the choices.
-fn Stays.settle(mut s: Stays) needs { dictation.reach.Native } {
+fn Stays.settle(mut s: Stays) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, dictation.reach.Native } {
     s.hold = dictation.reach.Hold { one_press: s.c.one_press }
     if s.c.keys.len() > 0 { dictation.reach.hold(s.c.keys) }
+    let heard = "keys ${s.c.keys}, ${if dictation.reach.allowed() { "allowed" } else { "not allowed: Accessibility is off" }}"
+    if heard != s.noted { note_down(heard); s.noted = heard.clone() }
     let o = s.ours
-    dictation.reach.set_menu("$NAME\n${o.say("Ouvrir", "Open")}\n${o.say("Réglages", "Settings")}\n\n${o.say("Copier la dernière dictée", "Copy the last dictation")}\n${o.say("Écrire encore la dernière dictée", "Paste the last dictation again")}\n\n${o.say("Quitter", "Quit")}")
+    dictation.reach.set_menu("$NAME\n${if dictation.reach.allowed() { o.say("Ouvrir", "Open") } else { o.say("Autoriser la touche…", "Allow the key…") }}\n${o.say("Réglages", "Settings")}\n\n${o.say("Copier la dernière dictée", "Copy the last dictation")}\n${o.say("Écrire encore la dernière dictée", "Paste the last dictation again")}\n\n${o.say("Quitter", "Quit")}")
 }
 
 fn Stays.window(mut s: Stays, page: str) needs { std.sys.Env, std.sys.Process, std.os.Libc } {
@@ -129,6 +136,7 @@ fn Stays.happens(mut s: Stays, what: dictation.reach.Happened, at: u64) needs { 
             return
         }
         .Called => { s.window(""); return }
+        .Access => { note_down(if dictation.reach.allowed() { "the keys can be heard" } else { "the keys can no longer be heard: Accessibility is off" }); s.settle(); return }
         .Click(x) => { match s.bubble.hit(x) { .Some(true) => s.accept(), .Some(false) => s.refuse(), .None => {} }; return }
         .KeyDown(_) => return
         .KeyUp(_) => return
@@ -147,11 +155,13 @@ fn Stays.happens(mut s: Stays, what: dictation.reach.Happened, at: u64) needs { 
             s.app = dictation.reach.front_name()
             dictation.reach.aim(true)
             let _ = s.ears.ask(.Begin { language: s.c.speaks.clone(), model: s.c.model.clone(), microphone: s.c.microphone.clone(), have, shows: s.c.live, hush: s.c.hush })
+            note_down("key down")
+            s.loudest = 0.0
             icon(true)
             s.bubble.say(Says { text: s.ours.say("Je t'écoute", "Listening") })
         }
-        .Finish => { if s.now != .Hears { return }; s.now = .Writes; s.since = clock_ms() - s.since; let _ = s.ears.ask(.End); icon(false); s.bubble.let_go(); dictation.reach.aim(false) }
-        .Drop => { if s.now == .Hears { let _ = s.ears.ask(.Drop); icon(false); s.now = .Rests; s.bubble.close() } else if s.now == .Asks { s.refuse() } }
+        .Finish => { if s.now != .Hears { return }; s.now = .Writes; s.since = clock_ms() - s.since; note_down("key up after ${s.since} ms"); let _ = s.ears.ask(.End); icon(false); s.bubble.let_go(); dictation.reach.aim(false) }
+        .Drop => { if s.now == .Hears { note_down("dropped: another key"); let _ = s.ears.ask(.Drop); icon(false); s.now = .Rests; s.bubble.close() } else if s.now == .Asks { s.refuse() } }
         .None => { if what == .Escape && s.now == .Asks { s.refuse() } }
     }
 }
@@ -163,16 +173,20 @@ fn Stays.hears_ears(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, s
     loop {
         match move s.ears.told.try_recv() {
             .Ok(.Words(w)) => if s.now == .Hears && s.c.live && w.len() > 0 { s.bubble.say(Says { text: w.clone() }) }
-            .Ok(.Level(l)) => if s.now == .Hears { s.bubble.hear(l) }
+            .Ok(.Level(l)) => { s.loudest = std.f32.max(s.loudest, l); if s.now == .Hears { s.bubble.hear(l) } }
             .Ok(.Language(_)) => {}
             .Ok(.Foreign(code)) => if !s.c.never.contains(code) { s.foreign = code.clone() }
             .Ok(.Trouble(why)) => {
+                note_down("trouble: $why")
                 icon(false)
                 s.now = .Rests
                 s.hold = dictation.reach.Hold { one_press: s.c.one_press }
                 s.tell(match why {
                     .NoMicrophone => s.ours.say("Aucun micro ne répond", "No microphone found")
                     .NotAllowed => s.ours.say("Le micro n'est pas autorisé", "Microphone access is off")
+                    .JustAllowed => s.ours.say("Micro autorisé. Recommence.", "Microphone allowed. Try again.")
+                    .Unsure => s.ours.say("Langue pas reconnue", "Couldn't tell the language")
+                    .Silent => s.ours.say("Ton micro n'envoie aucun son", "Your microphone is silent")
                     .NoPack => s.ours.say("La langue n'est pas installée", "Language not installed")
                 }, 3500)
             }
@@ -185,6 +199,7 @@ fn Stays.hears_ears(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, s
 
 fn Stays.done(mut s: Stays, words: str, language: str) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if s.now != .Writes { return }
+    note_down(if s.foreign.len() > 0 { "no pack for ${s.foreign}" } else if words.len() > 0 { "words came, in $language" } else { "nothing was heard, the loudest was ${(s.loudest * 100.0).to_u64()} of 100" })
     if s.foreign.len() > 0 {
         let t = tongue_of(s.foreign) ?? return
         s.now = .Asks
@@ -221,10 +236,11 @@ fn Stays.write(mut s: Stays, text: str) needs { dictation.reach.Native, std.sys.
     let _ = s.ears.ask(.Write(if spaced { " $text" } else { text.clone() }, s.place))
     s.bubble.fly(dictation.reach.aimed())
 }
-fn Stays.wrote(mut s: Stays, wrong: Option<dictation.reach.Refused>) needs { dictation.reach.Native, std.sys.Clock } {
+fn Stays.wrote(mut s: Stays, wrong: Option<dictation.reach.Refused>) needs { std.sys.Fs, std.sys.Env, dictation.reach.Native, std.sys.Clock } {
     let now = clock_ms()
     let text = s.sent.clone()
     s.sent = ""
+    note_down(if wrong is .Some(why) { "not written: $why" } else { "written" })
     if wrong is .None { s.last = (s.place, now); return }
     // Somebody speaks again: the words are among the dictations.
     if s.now != .Rests { return }
@@ -292,7 +308,7 @@ fn Stays.hears_fetch(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, 
 }
 
 /// What the window says: `quiet` while it takes the keys itself, `loud` after; `again` when the choices changed.
-fn Stays.hears_pane(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn Stays.hears_pane(mut s: Stays) needs { std.sys.Clock, dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let p = match move std.mem.replace(mut s.pane, .None) { .Some(p) => move p, .None => return }
     let gone = false
     let some = std.bytes.Bytes.new()
@@ -308,7 +324,7 @@ fn Stays.hears_pane(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, s
         p.rest = p.rest[i + 1..].clone()
         match line {
             // Two keys that no keyboard has: none is held while the window takes them all.
-            "quiet" => dictation.reach.hold([254u8, 254])
+            "quiet" => { dictation.reach.hold([254u8, 254]); s.noted = "the window asks for keys"; note_down(s.noted) }
             "loud" => { s.c = choices(); s.settle() }
             "again" => { s.c = choices(); s.settle() }
             "quit" => s.leaves = true

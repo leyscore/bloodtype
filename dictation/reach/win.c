@@ -684,3 +684,4 @@ void dictation_reach_give_back(void) {
     for (DWORD i = 0; i < n && i < 64; i++) HeapCompact(heaps[i], 0);
 }
 uint32_t dictation_reach_touched(void) { bool t = R.touched; R.touched = false; return t; }
+uint32_t dictation_reach_allowed(uint32_t ask) { (void)ask; return 1; }

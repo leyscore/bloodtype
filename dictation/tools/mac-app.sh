@@ -13,7 +13,7 @@ mkdir -p "$1"
 out=$(cd "$1" && pwd)
 cd "$here/../.."
 app="$out/Bloodtype.app"
-version=0.1.0
+version=0.1.1
 cpu=dictation/ears/cpu.blood
 main=dictation/app/main.blood
 cp "$cpu" "$out/cpu.before"

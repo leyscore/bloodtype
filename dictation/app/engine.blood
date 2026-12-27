@@ -4,8 +4,8 @@ namespace dictation.app
 
 /// What the two say to each other: one byte for which, four for how long, then the thing itself.
 @derive(Copy, Eq, Show)
-enum Note { Begin, Again, Sound, End, Drop, Words, Language, Foreign, NoPack, Done, Rests }
-const NOTES: [Note; 11] = [.Begin, .Again, .Sound, .End, .Drop, .Words, .Language, .Foreign, .NoPack, .Done, .Rests]
+enum Note { Begin, Again, Sound, End, Drop, Words, Language, Foreign, NoPack, Done, Rests, Unsure }
+const NOTES: [Note; 12] = [.Begin, .Again, .Sound, .End, .Drop, .Words, .Language, .Foreign, .NoPack, .Done, .Rests, .Unsure]
 
 fn note(kind: Note, what: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(what.len() + 5)
@@ -106,8 +106,10 @@ pub layer Four: std.tasks.Tasks needs { std.tasks.Tasks } {
     ..
 }
 
+/// Of voice `n`. `last`: nothing more will be said, and nothing can be written without an answer.
+struct Question { n: u64, sound: Vec<f32>, last: bool }
 /// The thread that tells languages: a question at a time.
-linear struct Guess { questions: std.sync.Receiver<(u64, Vec<f32>)>, back: std.sync.Sink<Heard>, dir: str }
+linear struct Guess { questions: std.sync.Receiver<Question>, back: std.sync.Sink<Heard>, dir: str }
 
 fn guess(move g: Guess) needs { std.sys.Fs, std.tasks.Tasks } {
     let Guess { questions, back, dir } = move g
@@ -117,7 +119,7 @@ fn guess(move g: Guess) needs { std.sys.Fs, std.tasks.Tasks } {
         loop {
             let q = questions.recv() catch { _ => break }
             if one is .None { one = open_guesser(dir) }
-            let _ = back.send(.Found(q.0, if one is .Some(x) { x.language(q.1) } else { .None }))
+            let _ = back.send(.Found(q.n, if one is .Some(x) { if q.last { x.likeliest(q.sound) } else { x.language(q.sound) } } else { .None }))
         }
     }
     questions.release()
@@ -149,6 +151,8 @@ struct Voicing {
     asked: u64 = 0
     asking: bool = false
     spoken: str = ""
+    /// Somebody spoke, in no language that could be told.
+    unsure: bool = false
 }
 
 /// Ready to hear `language` from the start of the sound. False: its pack is not here.
@@ -198,7 +202,7 @@ fn Voicing.finish(mut v: Voicing) needs { ears.card.Cards, std.tasks.Tasks, std.
 fn Voicing.words(v: Voicing) -> str { if v.long.len() > 0 { v.long[0].words() } else if v.voice.len() > 0 { v.voice[0].words() } else { "" } }
 
 fn serve(asks: std.sync.Receiver<Heard>, back: std.sync.Sink<Heard>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
-    let questions = std.sync.Channel.unbounded<(u64, Vec<f32>)>()
+    let questions = std.sync.Channel.unbounded<Question>()
     let hear = questions.with_receiver { r => r.share() }
     let guesser = std.sys.Thread.spawn(Guess { questions: move hear, back: back.share(), dir: dir.clone() }, std.sys.Thread.Options { name: .Some("language") }, guess)
     let v = Voicing {}
@@ -212,6 +216,7 @@ fn serve(asks: std.sync.Receiver<Heard>, back: std.sync.Sink<Heard>, dir: str) n
                 v.asked = 0
                 v.asking = false
                 v.spoken = ""
+                v.unsure = false
                 v.have = move have
                 v.model = move model
                 let _ = v.take(language, dir)
@@ -239,17 +244,21 @@ fn serve(asks: std.sync.Receiver<Heard>, back: std.sync.Sink<Heard>, dir: str) n
     questions.release()
 }
 
-fn Voicing.question(mut v: Voicing, questions: std.sync.Channel<(u64, Vec<f32>)>) {
-    let n = std.num.min(v.sound.len(), ENOUGH)
+fn Voicing.question(mut v: Voicing, questions: std.sync.Channel<Question>, last: bool) {
+    // The end of a long one: its start may be somebody who had not begun to speak.
+    let from = if last && v.sound.len() > ENOUGH { v.sound.len() - ENOUGH } else { 0 }
     v.asked = v.sound.len()
-    v.asking = questions.send((v.n, v.sound[..n].to_vec())) is .Ok(_)
+    v.asking = questions.send(Question { n: v.n, sound: v.sound[from..std.num.min(v.sound.len(), from + ENOUGH)].to_vec(), last }) is .Ok(_)
 }
 
 /// The language that is spoken is known: the one that is written follows it, when its pack is here.
 fn Voicing.found(mut v: Voicing, n: u64, what: Option<(str, f32)>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
     if n != v.n { return }
     v.asking = false
-    let .Some((code, _)) = what else { return }
+    let .Some((code, sure)) = what else { return }
+    // Only the last question is answered with less than this.
+    v.unsure = sure < 0.5
+    if v.unsure { return }
     v.spoken = code.clone()
     tell(.Language, code)
     if code == v.language && v.ready() { return }
@@ -261,7 +270,7 @@ fn Voicing.found(mut v: Voicing, n: u64, what: Option<(str, f32)>, dir: str) nee
 }
 
 /// While the keys are held. True: to be finished; false: forgotten; `.None`: the app leaves.
-fn listen(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Channel<(u64, Vec<f32>)>, dir: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
+fn listen(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Channel<Question>, dir: str) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
     let ending = false
     while !ending {
         // All that came meanwhile is heard at once.
@@ -282,20 +291,25 @@ fn listen(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Ch
         if x.len() == 0 { continue }
         if v.sound.len() < LONGEST { for s in x { v.sound.push(s) } }
         if v.hear(x) && !ending { tell(.Words, v.words()) }
-        if v.spoken.len() == 0 && !v.asking && v.asked < ENOUGH && v.sound.len() >= v.asked + STEP { v.question(questions) }
+        if v.spoken.len() == 0 && !v.asking && v.asked < ENOUGH && v.sound.len() >= v.asked + STEP { v.question(questions, false) }
     }
     .Some(true)
 }
 
-fn finish(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Channel<(u64, Vec<f32>)>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
+fn finish(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Channel<Question>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ears.card.Cards, std.tasks.Tasks } {
     // Most of the large ones need no language to write the last words.
     if v.long.len() > 0 { if !v.large[0].must_be_told() { v.finish() } }
     // Less than half a second says nothing of a language.
     if v.spoken.len() == 0 && v.sound.len() > 8000 {
-        if !v.asking && v.asked < std.num.min(v.sound.len(), ENOUGH) { v.question(questions) }
+        // What was asked on the way was about less than all of it.
+        let last = false
+        if !v.asking { last = !v.ready(); if last || v.asked < std.num.min(v.sound.len(), ENOUGH) { v.question(questions, last) } }
         while v.asking {
             match move asks.recv_timeout(3000000000) {
-                .Ok(.Found(n, what)) => v.found(n, what, dir)
+                .Ok(.Found(n, what)) => {
+                    v.found(n, what, dir)
+                    if n == v.n && !last && v.spoken.len() == 0 && !v.ready() { last = true; v.question(questions, true) }
+                }
                 .Ok(.Drop) => return
                 .Ok(_) => {}
                 .Err(_) => break
@@ -305,6 +319,7 @@ fn finish(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Ch
     v.finish()
     // Nothing was written, or in the wrong language: `Foreign` said which one it is.
     let language = if v.spoken.len() > 0 { v.spoken.clone() } else if v.long.len() > 0 && v.long[0].language.len() > 0 { v.long[0].language.clone() } else { v.language.clone() }
+    if v.unsure && v.words().len() == 0 { tell(.Unsure, ""); return }
     tell(.Done, "$language\n${v.words()}")
 }
 

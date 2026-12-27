@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 // What happens, as `reach_next` answers it: one of these, and in the bits above the first eight, which key or line.
-enum { REACH_DOWN = 1, REACH_UP = 2, REACH_OTHER = 3, REACH_ESCAPE = 4, REACH_MENU = 5, REACH_CLICK = 6, REACH_KEY_DOWN = 7, REACH_KEY_UP = 8, REACH_CALLED = 9 };
+enum { REACH_DOWN = 1, REACH_UP = 2, REACH_OTHER = 3, REACH_ESCAPE = 4, REACH_MENU = 5, REACH_CLICK = 6, REACH_KEY_DOWN = 7, REACH_KEY_UP = 8, REACH_CALLED = 9, REACH_ACCESS = 10 };
 // Keys go by their number on a USB keyboard (HID usage page 7), and this one for the Fn of a Mac.
 enum { REACH_FN = 0xff };
 // How it went. REACH_LOCKED: the system lets no app write there (an app of the administrator, a password field).
@@ -18,6 +18,9 @@ void dictation_reach_stop(void);
 void dictation_reach_keys(uint32_t a, uint32_t b);
 // Waits for what happens, at most `ms`. `at` is when, in milliseconds of a clock that only goes forward.
 uint32_t dictation_reach_next(uint32_t ms, uint64_t *at);
+// Whether the keys can be heard in every app; a Mac asks the person first. REACH_ACCESS says that it changed. `ask`: opens
+// the place where it is given.
+uint32_t dictation_reach_allowed(uint32_t ask);
 // The picture of the bar's icon: `side` by `side`, RGBA.
 // How many pixels wide the icon is best.
 uint32_t dictation_reach_icon_side(void);

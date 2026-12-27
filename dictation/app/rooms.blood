@@ -1,6 +1,9 @@
 /// The inside, every day: what was said, how it is written, the languages and the settings.
 namespace dictation.app
 
+/// In `copied`: the log was, not a dictation.
+const LOG_COPIED: i64 = -1
+
 fn Win.go_home(mut s: Win) needs { dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     s.back = false
     s.enter(.Home)
@@ -56,6 +59,8 @@ fn Win.on(mut s: Win, move m: Msg) needs { std.os.Libc, dictation.reach.Native, 
             s.down.clear()
         }
         .Take => s.take()
+        .CopyLog => { dictation.reach.copy(kept(LOG)); s.copied = LOG_COPIED; s.looked = 0.0 }
+        .Allow => dictation.reach.ask_allowed()
         .Cancel => { s.says.push("loud"); let old = std.mem.replace(mut s.fetch, .None); match move old { .Some(f) => f.end(), .None => {} }; s.go_home() }
         .ToKeys => {
             if s.step == .Home { s.back = true; s.says.push("quiet") }
@@ -259,10 +264,14 @@ fn draw_said(s: Win, mut v: ui.View<Msg>) {
             let low = words(mut v, 15.0, PLAIN, 0xf0cfcf)
             let name = s.letters.say(s.c.system(), s.c.keys, o)
             v.text("a", if s.c.one_press { o.say("Appuie sur $name et parle", "Press $name and speak") } else { o.say("Tiens $name et parle", "Hold $name and speak") }, big)
-            v.text("b", if s.c.one_press { o.say("Appuie encore une fois, et c'est écrit.", "Press again and it's written.") } else { o.say("Relâche, et c'est écrit là où tu es.", "Let go and it's written right where you are.") }, low)
+            if !s.allowed {
+                v.text("b", o.say("Active d'abord Bloodtype dans Accessibilité.", "Turn on Bloodtype in Accessibility first."), low)
+            } else { v.text("b", if s.c.one_press { o.say("Appuie encore une fois, et c'est écrit.", "Press again and it's written.") } else { o.say("Relâche, et c'est écrit là où tu es.", "Let go and it's written right where you are.") }, low) }
+            if !s.allowed { v.rect("room", ui.Box { w: fixed(1.0), h: fixed(48.0) }) }
         }
         v.col("touch", ui.Box { w: .Fill, h: .Fill }) { mut v => v.space() }
         v.catches { move e => match e.kind { .Down { .. } => .Send(Msg.Press(e.x, e.y)), .Up { .. } => .Send(Msg.Lift), .Cancel => .Send(Msg.Lift), _ => .Pass } }
+        if !s.allowed { v.col("allow", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 32.0, bottom: 20.0 } }) { mut v => go(mut v, "allow", o.say("Ouvrir le réglage", "Open the setting"), true, .Allow) } }
     }
     v.col("said", ui.Box { w: .Fill, pad: INSIDE }) { mut v =>
         if s.diary.len() == 0 {
@@ -582,5 +591,6 @@ fn draw_tune(s: Win, mut v: ui.View<Msg>) {
         choice(s, mut v, "letters", o.say("Lettres", "Letters"), "", .Letters, s.c.letters, letters)
         on_off(mut v, "sounds", o.say("Sons", "Sounds"), o.say("Les touches, les boutons et l'ouverture.", "Keys, buttons and the intro."), s.c.sounds, .Turn(.Sounds))
         line(mut v, "film", o.say("Revoir le premier lancement", "Replay the welcome"), o.say("L'ouverture, ta touche et ta voix.", "The intro, your key and your voice.")) { mut v => soft_button(mut v, "b", o.say("Revoir", "Replay"), .Again) }
+        line(mut v, "log", o.say("Journal", "Log"), o.say("Pour comprendre un problème. Il ne contient ni ta voix ni tes mots.", "To find out what went wrong. It holds neither your voice nor your words.")) { mut v => soft_button(mut v, "b", if s.copied == LOG_COPIED { o.say("Copié", "Copied") } else { o.say("Copier", "Copy") }, .CopyLog) }
     }
 }

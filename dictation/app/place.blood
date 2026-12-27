@@ -1,6 +1,9 @@
 /// What the app keeps on this computer: choices, dictations, models. All in its own folder, as plain files.
 namespace dictation.app
 
+// The one of `tools/mac-app.sh` too.
+pub const VERSION: str = "0.1.1"
+
 pub const NAME: str = "Bloodtype"
 
 pub fn own_folder() -> str needs { std.sys.Env } {

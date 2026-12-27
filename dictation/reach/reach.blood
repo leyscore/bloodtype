@@ -26,6 +26,7 @@ pub shareable extern service Native {
     priv fn zone() -> i32 = "dictation_reach_zone"
     priv fn boot(set: u32) -> u32 = "dictation_reach_boot"
     priv fn copy(text: [u8]) = "dictation_reach_copy"
+    priv fn allowed(ask: u32) -> u32 = "dictation_reach_allowed"
 }
 
 @derive(Copy, Eq, Show)
@@ -44,6 +45,8 @@ pub enum Happened {
     KeyDown(u8), KeyUp(u8)
     /// The app was opened once more.
     Called
+    /// The keys can be heard in every app from now on, or no longer.
+    Access
 }
 
 /// Why it did not go.
@@ -60,13 +63,18 @@ pub fn end() needs { Native } { Native.stop() }
 /// The keys to hold, by their number on a USB keyboard; none: every key is told.
 pub fn hold(keys: [u8]) needs { Native } { Native.keys(if keys.len() > 0 { keys[0].to_u32() } else { 0 }, if keys.len() > 1 { keys[1].to_u32() } else { 0 }) }
 
+/// Whether the keys are heard in every app: a Mac wants the person to allow it.
+pub fn allowed() -> bool needs { Native } { Native.allowed(0) != 0 }
+/// Opens the place where it is allowed.
+pub fn ask_allowed() needs { Native } { let _ = Native.allowed(1) }
+
 /// What happens next, and when, in milliseconds. `Nothing` once `ms` went by.
 pub fn next(ms: u32) -> (Happened, u64) needs { Native } {
     let at: u64 = 0
     let got = Native.next(ms, mut at)
     let more = got >> 8
     let what: Happened = match got & 255 {
-        1 => .Down, 2 => .Up, 3 => .OtherKey, 4 => .Escape, 5 => .Menu(more), 6 => .Click(more), 7 => .KeyDown(more.to_u8()), 8 => .KeyUp(more.to_u8()), 9 => .Called, _ => .Nothing
+        1 => .Down, 2 => .Up, 3 => .OtherKey, 4 => .Escape, 5 => .Menu(more), 6 => .Click(more), 7 => .KeyDown(more.to_u8()), 8 => .KeyUp(more.to_u8()), 9 => .Called, 10 => .Access, _ => .Nothing
     }
     (what, at)
 }

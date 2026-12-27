@@ -6,6 +6,7 @@
 #import <Carbon/Carbon.h>
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #include <IOKit/hidsystem/IOLLEvent.h>
 #include <fcntl.h>
 #include <malloc/malloc.h>
@@ -31,6 +32,8 @@ static struct {
     uint32_t a, b;
     bool down[256], eaten[256];
     bool held, running, bar, touched, asked;
+    // The tap no longer hears: the switch was turned off, or the system stopped it for good.
+    volatile bool dead;
     int only;
     // The cursor of the app in front, in points from the top left of the first screen.
     CGPoint aim;
@@ -41,7 +44,6 @@ static struct {
 static NSStatusItem *item;
 static NSPanel *bubble, *air;
 static CALayer *drop;
-static id watch;
 static NSString *const CALL = @"bloodtype.called";
 
 static uint64_t now_ms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000u; }
@@ -157,7 +159,9 @@ static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef e
     (void)proxy; (void)unused;
     // The system stops a tap it finds slow, and while a password is typed.
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        CGEventTapEnable(R.tap, true);
+        // Once it is no longer allowed, holding on to it would keep the keyboard from every app.
+        if (AXIsProcessTrusted()) CGEventTapEnable(R.tap, true);
+        else { R.dead = true; say(REACH_ACCESS); }
         memset(R.down, 0, sizeof R.down);
         if (R.held) { R.held = false; say(REACH_UP); }
         return e;
@@ -179,20 +183,35 @@ static void *listen_keys(void *unused) {
 }
 // The tap, once it is allowed.
 static bool tap(void) {
-    if (R.tap) return true;
+    if (R.tap && !R.dead) return true;
+    if (R.tap) {
+        // Its thread ends with it.
+        CFMachPortInvalidate(R.tap);
+        CFRelease(R.tap);
+        R.tap = NULL;
+        memset(R.down, 0, sizeof R.down);
+        if (R.held) { R.held = false; say(REACH_UP); }
+    }
+    R.dead = false;
     if (!AXIsProcessTrusted()) return false;
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) | CGEventMaskBit(kCGEventFlagsChanged);
     R.tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, on_event, NULL);
     pthread_t t;
     if (R.tap && pthread_create(&t, NULL, listen_keys, NULL) == 0) pthread_detach(t);
+    if (R.tap) say(REACH_ACCESS);
     return R.tap != NULL;
 }
+// Whether what was allowed still is: a tap that was cut says nothing by itself.
+static void check(void) { if (R.tap && !R.dead && (!AXIsProcessTrusted() || !CGEventTapIsEnabled(R.tap))) { R.dead = true; say(REACH_ACCESS); } }
 
 @interface BloodtypeBar : NSObject <NSApplicationDelegate>
 @end
 @implementation BloodtypeBar
 - (void)chosen:(NSMenuItem *)line { say(REACH_MENU | (uint32_t)line.tag << 8); }
 - (void)called:(NSNotification *)unused { (void)unused; say(REACH_CALLED); }
+// The switch moved, or the Mac woke up. What is asked right then may still get the old answer.
+- (void)access:(NSNotification *)unused { (void)unused; [self performSelector:@selector(look) withObject:nil afterDelay:0.5]; }
+- (void)look { check(); }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)any { (void)app; (void)any; say(REACH_CALLED); return NO; }
 @end
 static BloodtypeBar *bar;
@@ -207,18 +226,52 @@ static BloodtypeBar *bar;
 }
 @end
 
+// The window's process takes its events itself and gives those of the keyboard to nobody else: a monitor of AppKit, which
+// waits for `sendEvent:`, would never be told. So they are read as they come out of the queue.
+typedef NSEvent *(*NextEvent)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
+static NextEvent next_event;
+static bool typed(NSEvent *e) {
+    if (!R.running || (e.type != NSEventTypeKeyDown && e.type != NSEventTypeKeyUp && e.type != NSEventTypeFlagsChanged)) return false;
+    uint32_t k = key_of(e.keyCode);
+    let_go((uint64_t)e.modifierFlags, k);
+    bool down = e.type == NSEventTypeFlagsChanged ? ((uint64_t)e.modifierFlags & bit_of(k)) != 0 : e.type == NSEventTypeKeyDown;
+    return heard(k, down);
+}
+static NSEvent *next_read(id app, SEL name, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL take) {
+    NSEvent *e;
+    do e = next_event(app, name, mask, until, mode, take); while (e && take && typed(e));
+    return e;
+}
+static void read_events(void) {
+    if (next_event) return;
+    Method m = class_getInstanceMethod(NSApplication.class, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+    next_event = (NextEvent)method_getImplementation(m);
+    method_setImplementation(m, (IMP)next_read);
+}
+
+// The window leaves alone: the keys still answer. Its menu says so, or who quits there would believe that all is closed.
+static void name_quit(void) {
+    __block id seen = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        NSMenu *app = NSApp.mainMenu.itemArray.firstObject.submenu;
+        for (NSMenuItem *i in app.itemArray) {
+            if (![i.keyEquivalent isEqualToString:@"q"]) continue;
+            i.title = [NSLocale.preferredLanguages.firstObject hasPrefix:@"fr"] ? @"Fermer la fenêtre, Bloodtype reste actif" : @"Close Window, Keep Bloodtype Running";
+            [NSNotificationCenter.defaultCenter removeObserver:seen];
+            seen = nil;
+            return;
+        }
+    }];
+}
+
 int32_t dictation_reach_start(uint32_t with_bar) {
     if (R.running) return REACH_DONE;
     @autoreleasepool {
         if (!with_bar) {
             // The window's own process: only what is typed in it, which needs no permission.
             [NSApplication sharedApplication];
-            watch = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
-                uint32_t k = key_of(e.keyCode);
-                let_go((uint64_t)e.modifierFlags, k);
-                bool down = e.type == NSEventTypeFlagsChanged ? ((uint64_t)e.modifierFlags & bit_of(k)) != 0 : e.type == NSEventTypeKeyDown;
-                return heard(k, down) ? nil : e;
-            }];
+            read_events();
+            name_quit();
             R.running = true;
             return REACH_DONE;
         }
@@ -237,6 +290,8 @@ int32_t dictation_reach_start(uint32_t with_bar) {
         NSApp.delegate = bar;
         [NSApp finishLaunching];
         [NSDistributedNotificationCenter.defaultCenter addObserver:bar selector:@selector(called:) name:CALL object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        [NSDistributedNotificationCenter.defaultCenter addObserver:bar selector:@selector(access:) name:@"com.apple.accessibility.api" object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:bar selector:@selector(access:) name:NSWorkspaceDidWakeNotification object:nil];
         item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
         R.a = R.b = NONE;
         R.bar = R.running = true;
@@ -247,8 +302,8 @@ int32_t dictation_reach_start(uint32_t with_bar) {
 
 void dictation_reach_stop(void) {
     if (!R.running) return;
-    if (watch) { [NSEvent removeMonitor:watch]; watch = nil; }
     if (R.tap) CGEventTapEnable(R.tap, false);
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:bar];
     if (item) { [NSStatusBar.systemStatusBar removeStatusItem:item]; item = nil; }
     [bubble orderOut:nil];
     R.running = false;
@@ -261,6 +316,11 @@ void dictation_reach_keys(uint32_t a, uint32_t b) {
     if (!R.bar || a == NONE || a == 0) return;
     // Asked once; the system shows the way to the switch.
     if (!tap() && !R.asked) { R.asked = true; AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES }); }
+}
+
+uint32_t dictation_reach_allowed(uint32_t ask) {
+    if (ask) @autoreleasepool { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]]; }
+    return R.bar ? R.tap && !R.dead : AXIsProcessTrusted();
 }
 
 static bool take(uint32_t *what, uint64_t *at) {
@@ -281,7 +341,8 @@ uint32_t dictation_reach_next(uint32_t ms, uint64_t *at) {
         // The window's process has its own loop.
         if (!R.bar) { if (!left) { *at = now; break; } usleep(1000); continue; }
         // Until it is allowed, it looks every second whether it is.
-        if (!tap() && left > 1000) left = 1000;
+        if (!tap()) { if (left > 1000) left = 1000; }
+        else if (left > 30000) { check(); left = 30000; }
         NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:(double)left / 1000.0] inMode:NSDefaultRunLoopMode dequeue:YES];
         if (e) [NSApp sendEvent:e];
         else if (now_ms() >= until) { *at = now_ms(); break; }

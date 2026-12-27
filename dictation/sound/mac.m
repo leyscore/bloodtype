@@ -55,21 +55,23 @@ static void microphones(bool (^each)(AudioObjectID d, NSString *name)) {
     }
 }
 
-// Waits for the person's answer, the first time.
-static bool allowed(void) {
+// As `dictation_sound_open` answers. The first time, waits for what the person says: nobody speaks to a question on the screen,
+// so what comes next would be the end of a sentence at best.
+static int32_t allowed(void) {
     AVAuthorizationStatus s = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-    if (s != AVAuthorizationStatusNotDetermined) return s == AVAuthorizationStatusAuthorized;
+    if (s != AVAuthorizationStatusNotDetermined) return s == AVAuthorizationStatusAuthorized ? 0 : 2;
     dispatch_semaphore_t said = dispatch_semaphore_create(0);
     __block bool yes = false;
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) { yes = ok; dispatch_semaphore_signal(said); }];
     dispatch_semaphore_wait(said, DISPATCH_TIME_FOREVER);
-    return yes;
+    return yes ? 3 : 2;
 }
 
 int32_t dictation_sound_open(const uint8_t *name, uint64_t len) {
     if (M.in) return 0;
     @autoreleasepool {
-        if (!allowed()) return 2;
+        int32_t why = allowed();
+        if (why) return why;
         AudioObjectPropertyAddress a = of(kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal);
         AudioObjectID any = kAudioObjectUnknown;
         UInt32 n = sizeof any;

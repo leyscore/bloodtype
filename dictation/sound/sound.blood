@@ -10,14 +10,14 @@ pub shareable extern service Native {
     priv fn hush(what: u32) = "dictation_sound_hush"
 }
 
-/// Why nothing is heard.
+/// Why nothing is heard. `JustAllowed`: the person was asked, and said yes: it opens the next time.
 @derive(Copy, Eq, Show)
-pub enum Deaf { NoMicrophone, NotAllowed }
+pub enum Deaf { NoMicrophone, NotAllowed, JustAllowed }
 
 /// The microphone of that name, the system's own if it is empty or gone.
 pub fn open(name: str) -> Option<Deaf> needs { Native } {
     let b = std.bytes.of_str(name)
-    match Native.open(b.view_of()) { 0 => .None, 2 => .Some(.NotAllowed), _ => .Some(.NoMicrophone) }
+    match Native.open(b.view_of()) { 0 => .None, 2 => .Some(.NotAllowed), 3 => .Some(.JustAllowed), _ => .Some(.NoMicrophone) }
 }
 pub fn close() needs { Native } { Native.close() }
 

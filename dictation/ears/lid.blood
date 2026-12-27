@@ -340,3 +340,12 @@ pub fn Guesser.language(g: Guesser, x: [f32]) -> Option<(str, f32)> needs { std.
     if p[best] < (if heard.len() >= 64000 { 0.8 } else { 0.9 }) { return .None }
     .Some((g.langs[best].clone(), p[best]))
 }
+/// The same once nothing more will be said: the likeliest one, however unsure. None: nobody spoke.
+pub fn Guesser.likeliest(g: Guesser, x: [f32]) -> Option<(str, f32)> needs { std.tasks.Tasks } {
+    let heard = g.speech(x)
+    if heard.len() < 8000 { return .None }
+    let p = g.guess(heard)
+    let best: u64 = 0
+    for i in 0..p.len() { if p[i] > p[best] { best = i } }
+    .Some((g.langs[best].clone(), p[best]))
+}

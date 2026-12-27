@@ -32,7 +32,9 @@ pub enum Told {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Trouble { NoMicrophone, NotAllowed, NoPack }
+/// `JustAllowed`: the system asked for the microphone, and what was said meanwhile is lost. `Silent`: a microphone answers, but
+/// nothing at all comes from it: it is cut, or it is not the one that is spoken in. `Unsure`: in no language that could be told.
+pub enum Trouble { NoMicrophone, NotAllowed, JustAllowed, NoPack, Silent, Unsure }
 
 pub linear struct Ears { pub told: std.sync.Channel<Told>, asks: std.sync.Channel<Ask>, to: std.sync.Sink<Ask>, thread: std.sys.Thread<()> }
 
@@ -81,7 +83,7 @@ fn live(move i: Inside) needs { std.sys.Process, std.sys.Clock, std.os.Libc, dic
         match move a {
             .Begin { language, model, microphone, have, shows, hush } => {
                 // The microphone first: what is said while the models are read is not lost.
-                if tape.open(microphone) is .Some(why) { let _ = told.send(.Trouble(if why == .NotAllowed { .NotAllowed } else { .NoMicrophone })); continue }
+                if tape.open(microphone) is .Some(why) { let _ = told.send(.Trouble(match why { .NotAllowed => .NotAllowed, .JustAllowed => .JustAllowed, .NoMicrophone => .NoMicrophone })); continue }
                 if hush { dictation.sound.hush(true) }
                 e.foreign = false
                 e.asks(.Begin, asked(language, model, have, shows))
@@ -168,6 +170,7 @@ fn Engine.hears(mut e: Engine, told: std.sync.Sink<Told>, ns: u64) needs { std.s
             .Language => { let _ = told.send(.Language(text)) }
             .Foreign => { e.foreign = true; let _ = told.send(.Foreign(text)) }
             .NoPack => { let _ = told.send(.Trouble(.NoPack)) }
+            .Unsure => { let _ = told.send(.Trouble(.Unsure)) }
             .Done => { let i = text.find("\n") catch { _ => 0 }; let _ = told.send(.Done { words: text[i + 1..].clone(), language: text[..i].clone() }) }
             _ => {}
         }
@@ -179,6 +182,8 @@ fn Engine.hears(mut e: Engine, told: std.sync.Sink<Told>, ns: u64) needs { std.s
 /// While the keys are held. False: the app leaves.
 fn Engine.listens(mut e: Engine, mut tape: Tape, asks: std.sync.Receiver<Ask>, told: std.sync.Sink<Told>) -> bool needs { std.sys.Process, std.sys.Clock, dictation.reach.Native, dictation.sound.Native } {
     let ending = false
+    let peak: f32 = 0.0
+    let since = std.sys.Clock.now()
     loop {
         while asks.try_recv() is .Ok(a) {
             match move a {
@@ -191,11 +196,17 @@ fn Engine.listens(mut e: Engine, mut tape: Tape, asks: std.sync.Receiver<Ask>, t
         // The last word is still in the air as the key goes up.
         let x = tape.read(if ending { 3200 } else { 1600 }, 250)
         if x.len() > 0 {
+            for s in x { peak = std.f32.max(peak, std.f32.abs(s)) }
             let from: u64 = 0
             while from < x.len() { let to = std.num.min(from + 800, x.len()); let _ = told.send(.Level(loudness(x[from..to]))); from = to }
             e.says(.Sound, bytes_of(x))
         }
-        if ending { e.says(.End, []); return true }
+        if ending {
+            // The quietest room is louder than this in any microphone.
+            if peak < 0.0008 && std.sys.Clock.now() - since > 700000000 { e.says(.Drop, []); let _ = told.send(.Trouble(.Silent)); return true }
+            e.says(.End, [])
+            return true
+        }
         if e.owed > 0 { e.hears(told, 1000) }
     }
 }

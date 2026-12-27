@@ -3,7 +3,8 @@
 #include <stdint.h>
 
 // Opens the microphone called `name`, or the system's own when it is empty: 16,000 samples a second, one channel, of 16
-// bits. 0: it hears; 1: there is none; 2: the system does not allow it.
+// bits. 0: it hears; 1: there is none; 2: the system does not allow it; 3: the
+// system asked, and the person said yes: it opens the next time.
 int32_t dictation_sound_open(const uint8_t *name, uint64_t len);
 // What was heard since the last time, waiting `ms` at most for `least` samples. Answers how many.
 uint64_t dictation_sound_read(int16_t *to, uint64_t cap, uint64_t least, uint32_t ms);

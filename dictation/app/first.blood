@@ -235,7 +235,7 @@ fn Win.hears_keys(mut s: Win) needs { std.sys.Process, std.os.Libc, dictation.re
     }
 }
 
-fn Win.hears_ears(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs } {
+fn Win.hears_ears(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     loop {
         let e = if s.ears is .Some(e) { e.told.try_recv() } else { return }
         match move e {
@@ -247,6 +247,10 @@ fn Win.hears_ears(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.s
                 s.hears = false; s.waits = false; s.pool.to_grow = 0.0
                 s.hold = dictation.reach.Hold {}
                 if why == .NoPack { s.to_ready(); continue }
+                note_down("first words: $why")
+                if why == .JustAllowed { s.say("Ton micro est autorisé", "Your microphone is allowed", if s.sel.len() > 1 { "Tiens tes touches encore une fois et dis une phrase." } else { "Tiens ta touche encore une fois et dis une phrase." }, if s.sel.len() > 1 { "Hold your keys once more and say something." } else { "Hold your key once more and say something." }); continue }
+                if why == .Unsure { s.say("Je n'ai pas reconnu ta langue", "I couldn't tell your language", "Dis une phrase un peu plus longue, ou choisis ta langue.", "Say a slightly longer sentence, or choose your language."); continue }
+                if why == .Silent { s.say("Ton micro n'envoie aucun son", "Your microphone is silent", "Choisis le bon micro dans les réglages de son de ton ordinateur, puis réessaie.", "Choose the right microphone in your computer's sound settings, then try again."); continue }
                 s.say("Je n'entends pas ton micro", "I can't hear your microphone", if why == .NotAllowed { "Autorise le micro pour Bloodtype dans les réglages de ton ordinateur." } else { "Branche un micro, puis tiens la touche encore une fois." }, if why == .NotAllowed { "Allow the microphone for Bloodtype in your computer's settings." } else { "Plug in a microphone, then hold the key again." })
             }
             .Ok(.Done { words, language }) => {
@@ -254,6 +258,7 @@ fn Win.hears_ears(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.s
                 if s.step == .Ready || s.step == .Bring || s.step == .Known { s.phrase = words.clone(); s.to_ready(); continue }
                 if s.step != .Speak { continue }
                 if s.foreign.len() > 0 { let code = s.foreign.clone(); s.to_known(code) } else if words.len() > 0 { s.phrase = words.clone(); s.tongue = language.clone(); s.to_ready() } else {
+                    note_down("first words: nothing was heard")
                     s.say("Je n'ai rien entendu", "I didn't hear anything", "Tiens la touche, parle, puis relâche.", "Hold the key, speak, then let go.")
                 }
             }
@@ -421,6 +426,8 @@ fn Win.to_ready(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.sys
     if s.tongue.len() > 0 { s.c.speaks = s.tongue.clone() }
     s.c.save()
     dictation.reach.hold([254u8, 254])
+    // The key works from here on, wherever the person goes: many try it before they press the button.
+    s.says.push("loud")
     let name = s.letters.say(s.c.system(), s.sel, s.ours)
     if s.phrase.len() > 0 {
         let p = if s.phrase.char_count() > 420 { "${s.phrase[..byte_at(s.phrase, 418)]}…" } else { s.phrase.clone() }
@@ -495,7 +502,9 @@ fn draw_head(s: Win, mut v: ui.View<Msg>, lit: bool) {
         } else if s.head.len() > 0 {
             v.col("room", ui.Box { w: .Fill, max_w: 720.0, align: .Center }) { mut v => v.text("t", s.head, title); v.describe_heading() }
         }
-        if s.sub.len() > 0 { v.col("sub", ui.Box { w: .Fill, max_w: if s.hears { WORDS_W } else { 560.0 }, align: .Center }) { mut v => v.text("t", if s.hears { ending(s.sub, (2.0 * std.f32.min(s.w - 48.0, WORDS_W) / 9.0).to_u64()) } else { s.sub.clone() }, sub) } }
+        if s.step == .Ready && !s.allowed {
+            v.col("sub", ui.Box { w: .Fill, max_w: 560.0, align: .Center }) { mut v => v.text("t", s.ours.say("Dernière étape : active Bloodtype dans Accessibilité, pour que ta touche marche dans toutes tes apps.", "Last step: turn on Bloodtype in Accessibility, so your key works in every app."), sub) }
+        } else if s.sub.len() > 0 { v.col("sub", ui.Box { w: .Fill, max_w: if s.hears { WORDS_W } else { 560.0 }, align: .Center }) { mut v => v.text("t", if s.hears { ending(s.sub, (2.0 * std.f32.min(s.w - 48.0, WORDS_W) / 9.0).to_u64()) } else { s.sub.clone() }, sub) } }
     }
 }
 
@@ -530,7 +539,10 @@ fn draw_foot(s: Win, mut v: ui.View<Msg>, lit: bool) {
         }
         .Tongues => if s.back { quiet(mut v, "cancel", o.say("Annuler", "Cancel"), false, .Cancel) } else { quiet(mut v, "voice", o.say("Revenir à la voix", "Use my voice instead"), false, .ToVoice) }
         .Bring => { if s.fetch_failed { go(mut v, "again", o.say("Réessayer", "Try again"), false, .Bring) }; if !s.waits { quiet(mut v, "stop", o.say("Arrêter", "Stop"), false, .Stop) } }
-        .Ready => go(mut v, "done", o.say("Commencer à dicter", "Start dictating"), false, .Finish)
+        .Ready => if !s.allowed {
+            go(mut v, "allow", o.say("Ouvrir le réglage", "Open the setting"), false, .Allow)
+            quiet(mut v, "later", o.say("Plus tard", "Later"), false, .Finish)
+        } else { go(mut v, "done", o.say("Commencer à dicter", "Start dictating"), false, .Finish) }
         _ => {}
     }
 }

@@ -1,0 +1,16 @@
+/// What went well and what did not, in a small file of this computer, to find out why a key does nothing. Never what was
+/// said, nor in which app.
+namespace dictation.app
+
+const LOG: str = "log.txt"
+/// It keeps this many lines, the last ones.
+const LINES: u64 = 300
+
+fn note_down(what: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let all: Vec<str> = []
+    for l in kept(LOG).split("\n") { if l.len() > 0 { all.push(l.clone()) } }
+    // To the second, by the clock of Greenwich.
+    all.push("${std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1000000000 * 1000000000 })} $what")
+    keep(LOG, "${std.text.join(all[(if all.len() > LINES { all.len() - LINES } else { 0 })..].to_vec(), "\n")}\n")
+}
+fn system_name() -> str { match std.os.target() { .MacOs => "macOS", .Windows => "Windows", _ => "Linux" } }
