@@ -25,7 +25,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.webp" width="82%" alt="A sentence dictated in TextEdit: the words show in a red bubble while it is said, then a drop flies to the cursor and the sentence is written.">
+  <a href="docs/film.mp4"><img src="docs/film.webp" width="100%" alt="The film of Bloodtype: a dictation on a Mac, its speed next to Hex and Handy, its size, its memory and its models. Click to watch it with sound."></a><br />
+  <a href="docs/film.mp4">Watch it with sound</a>
 </p>
 
 <a id="how-it-works"></a>
