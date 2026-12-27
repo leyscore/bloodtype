@@ -25,8 +25,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/film.mp4"><img src="docs/film.webp" width="100%" alt="The film of Bloodtype: a dictation on a Mac, its speed next to Hex and Handy, its size, its memory and its models. Click to watch it with sound."></a><br />
-  <a href="docs/film.mp4">Watch it with sound</a>
+  <a href="https://bloodtype.kalka.design"><img src="docs/film.webp" width="100%" alt="The film of Bloodtype: a dictation on a Mac, its speed next to Hex and Handy, its size, its memory and its models."></a>
 </p>
 
 <a id="how-it-works"></a>
