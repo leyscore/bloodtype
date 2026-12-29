@@ -47,6 +47,7 @@ fi
 strip -x "$app/Contents/MacOS/bloodtype"
 cp dictation/logo/bloodtype.icns "$app/Contents/Resources/bloodtype.icns"
 cp dictation/ears/LICENSE "$app/Contents/Resources/LICENSE.txt"
+cp dictation/ears/NOTICE "$app/Contents/Resources/NOTICE.txt"
 cat dictation/ears/THIRD-PARTY.md dictation/app/sounds.NOTICE dictation/app/onest.LICENSE pkg/LICENSE-BLOOD > "$app/Contents/Resources/THIRD-PARTY.txt"
 cat "$notices" >> "$app/Contents/Resources/THIRD-PARTY.txt"
 cat > "$app/Contents/Info.plist" <<P

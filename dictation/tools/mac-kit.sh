@@ -15,7 +15,7 @@ sed -i 's/ears\.card\.Cards\.No/ears.card.Metal, ears.card.Cards.Mac/' "$D/dicta
 flags=$(sed -n 's/^cflags: //p' "$D/ll/MANIFEST.txt")
 ls "$D"/ll/*.ll | xargs -P4 -I{} sh -c "clang-19 -c $flags"' "$1" -o "$2/$(basename "$1" .ll).o"' _ {} "$k/objects"
 cp -r "$D/ll/native" "$D/ll/MANIFEST.txt" "$k/objects/"
-git archive HEAD dictation/tools dictation/logo dictation/app/sounds.NOTICE dictation/app/onest.LICENSE dictation/ears/LICENSE dictation/ears/THIRD-PARTY.md pkg/LICENSE-BLOOD tools/entitlements.plist | tar x -C "$k"
+git archive HEAD dictation/tools dictation/logo dictation/app/sounds.NOTICE dictation/app/onest.LICENSE dictation/ears/LICENSE dictation/ears/NOTICE dictation/ears/THIRD-PARTY.md pkg/LICENSE-BLOOD tools/entitlements.plist | tar x -C "$k"
 home=$(dirname "$(realpath "$(command -v blood)")"); [ -f "$home/THIRD-PARTY-NOTICES.md" ] || home=$HOME/.blood/default
 cp "$home/THIRD-PARTY-NOTICES.md" "$k/objects/"
 git rev-parse HEAD > "$k/objects/COMMIT"

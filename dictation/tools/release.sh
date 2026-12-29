@@ -12,7 +12,7 @@ blood_home=$(dirname "$(realpath "$(command -v blood)")"); [ -f "$blood_home/LIC
 
 blood_version() { sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood; }
 papers() { # FOLDER: the licence, and what comes from others
-  cp dictation/ears/LICENSE "$1/LICENSE.txt"
+  cp dictation/ears/LICENSE "$1/LICENSE.txt"; cp dictation/ears/NOTICE "$1/NOTICE.txt"
   { cat dictation/ears/THIRD-PARTY.md dictation/app/sounds.NOTICE; printf '\n\nThe Onest typeface\n\n'; cat dictation/app/onest.LICENSE
     printf '\n\nBlood, and its interface toolkit\n\n'; cat "$blood_home/LICENSE" "$blood_home/THIRD-PARTY-NOTICES.md" "$blood_home/UNICODE-LICENSE.txt"
     [ -z "$2" ] || { printf '\n\nwgpu-native, in lib/\n\n'; cat "$2"; }; } > "$1/THIRD-PARTY.txt"
@@ -21,7 +21,7 @@ Bloodtype $version ($commit)
 
 $3
 
-Bloodtype is free software, under the GNU General Public License, version 3 or later (LICENSE.txt).
+Bloodtype is free software, under the Apache License 2.0 (LICENSE.txt, NOTICE.txt).
 Its source is bloodtype-source.tar.gz, offered in the same place as this download.
 T
 }
@@ -63,11 +63,11 @@ Workspace {
     toolchain: "$(blood_version)"
 }
 T
-cp dictation/ears/LICENSE "$s/LICENSE"
+cp dictation/ears/LICENSE dictation/ears/NOTICE "$s/"
 cat > "$s/README.md" <<T
 # Bloodtype $version ($commit)
 
-The whole source of the app. GNU General Public License, version 3 or later; \`pkg/\` comes from Blood, under MIT.
+The whole source of the app. Apache License 2.0; \`pkg/\` comes from Blood, under MIT.
 
 - Linux: \`tools/setup-linux.sh\`, then \`BLOOD_CPU=x86-64-v3 blood build dictation.app.main --release -o bloodtype\`
 - Windows, from Linux: \`dictation/tools/build-windows.sh OUT\`

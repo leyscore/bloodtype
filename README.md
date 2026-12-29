@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img alt="license: GPL v3+" src="https://img.shields.io/badge/license-GPL%20v3%2B-B5101A?style=flat-square&labelColor=121214"></a>
+  <a href="LICENSE"><img alt="license: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-B5101A?style=flat-square&labelColor=121214"></a>
   <a href="https://github.com/anomalyco/blood"><img alt="written in: Blood" src="https://img.shields.io/badge/written%20in-Blood-B5101A?style=flat-square&labelColor=121214"></a>
   <a href="#what-it-needs"><img alt="runs on: Mac, Windows, Linux" src="https://img.shields.io/badge/runs%20on-Mac,%20Windows,%20Linux-B5101A?style=flat-square&labelColor=121214"></a>
   <a href="#how-it-works"><img alt="account: none" src="https://img.shields.io/badge/account-none-B5101A?style=flat-square&labelColor=121214"></a>
@@ -187,7 +187,7 @@ How it is made: [dictation/README.md](dictation/README.md).
 
 ## Licence
 
-GNU General Public License, version 3 or later. `pkg/` comes from Blood, under MIT, and was changed in places. The models have
+Apache License 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE). The downloads up to 0.1.2 were made under the GPL, version 3 or later. `pkg/` comes from Blood, under MIT, and was changed in places. The models have
 their own licences; what else comes from others is in [dictation/ears/THIRD-PARTY.md](dictation/ears/THIRD-PARTY.md). The voice in
 the pictures is from [FLEURS](https://huggingface.co/datasets/google/fleurs), by Google, CC BY 4.0. Bloodtype is not made by the
 authors of these models, and they do not endorse it.

@@ -12,7 +12,7 @@ It is also a command:
     bloodtype transcribe FILE... [--language fr] [--model parakeet-v3] [--download] [--json]
     bloodtype history [WORDS]
 
-- `ears`: the engine that hears, GPL-3.0-or-later, so the whole app is under the GPL.
+- `ears`: the engine that hears. It and the whole app are under the Apache License 2.0.
 - `reach`: the system's side in C: keys, icon, bubble, typing in the app in front.
 - `sound`: the microphone, what is played, and the music lowered meanwhile. The recordings are in `app/sound_data.blood`,
   made by `tools/sounds.py`; credits in `app/sounds.NOTICE`.

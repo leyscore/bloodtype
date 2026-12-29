@@ -5,7 +5,7 @@ pub const TEXT: str = """
 // What the graphics card computes, in Metal's own language: the only one it takes. Everything around it is
 // in Blood (ears/card.blood). Large products read what they multiply straight into the registers that hold
 // blocks of 8 x 8, a way found in Vein's kernels (Aiden Kim, MIT: see THIRD-PARTY.md).
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: Apache-2.0
 #include <metal_stdlib>
 using namespace metal;
 
