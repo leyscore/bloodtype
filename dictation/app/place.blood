@@ -2,7 +2,7 @@
 namespace dictation.app
 
 // The one of `tools/mac-app.sh` too.
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 pub const NAME: str = "Bloodtype"
 
@@ -30,6 +30,8 @@ pub struct Choices {
     pub kept: i64 = 30
     /// Words are shown while they are said.
     pub live: bool = true
+    /// Fewer effects: `yes`, `no`, or as the system says.
+    pub calm: str = ""
     /// Those of the keys, the buttons and the opening.
     pub sounds: bool = true
     /// What the computer plays is lowered while somebody speaks.
@@ -46,11 +48,15 @@ pub struct Choices {
     pub as_heard: bool = false
     /// One press starts and the next one ends; the keys are never held.
     pub one_press: bool = false
+    /// New versions are looked for, and put in place when the app opens.
+    pub renews: bool = true
     /// Languages that were offered, and are not spoken.
     pub never: Vec<str> = []
 }
 @derive(std.Json, Eq)
 pub struct Mend { pub heard: str = "", pub written: str = "" }
+
+pub fn Choices.is_calm(c: Choices) -> bool needs { dictation.reach.Native } { match c.calm { "yes" => true, "no" => false, _ => dictation.reach.calm() } }
 
 fn keep(name: str, text: str) needs { std.sys.Env, std.sys.Fs } {
     let dir = own_folder()

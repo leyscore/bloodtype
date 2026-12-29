@@ -23,6 +23,8 @@ pub shareable extern service Native {
     priv fn letter(key: u32) -> u32 = "dictation_reach_letter"
     priv fn tongue(mut to: [u8]) -> u64 = "dictation_reach_tongue"
     priv fn seen() -> u32 = "dictation_reach_seen"
+    priv fn quits() -> u32 = "dictation_reach_quits"
+    priv fn calm() -> u32 = "dictation_reach_calm"
     priv fn zone() -> i32 = "dictation_reach_zone"
     priv fn boot(set: u32) -> u32 = "dictation_reach_boot"
     priv fn copy(text: [u8]) = "dictation_reach_copy"
@@ -130,6 +132,10 @@ pub fn use_font(file: [u8]) needs { Native } { Native.font(file) }
 pub fn letter(key: u8) -> Option<u32> needs { Native } { let c = Native.letter(key.to_u32()); if c > 32 { .Some(c) } else { .None } }
 /// `fr-FR`.
 pub fn tongue() -> str needs { Native } { let b = Vec.filled<u8>(64, 0); let n = Native.tongue(mut b); std.text.from_utf8_lossy(b[..n]) }
+/// The window was not only closed: the whole app was asked to quit.
+pub fn quits() -> bool needs { Native } { Native.quits() == 1 }
+/// The person asked the system for fewer movements.
+pub fn calm() -> bool needs { Native } { Native.calm() != 0 }
 /// A window of this program can be seen, as far as the system tells.
 pub fn seen() -> bool needs { Native } { Native.seen() == 1 }
 /// Seconds to add to the clock of Greenwich.

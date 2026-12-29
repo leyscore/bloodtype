@@ -12,6 +12,11 @@ linear struct Pane { child: std.sys.IoChild, rest: str }
 linear struct Stays {
     ears: Ears
     fetch: Option<Fetch>
+    /// Looks for a new version, when it does so next, the one that is here, and whether it is wanted now.
+    looks: Option<Looks>
+    look_at: u64
+    fresh: Fresh
+    renews: bool
     pane: Option<Pane>
     c: Choices
     ours: Ours
@@ -47,11 +52,21 @@ pub fn stay(quiet: bool) -> u8 needs { dictation.reach.Native, dictation.sound.N
         std.sys.Stdio.eprintln("bloodtype: the keys cannot be listened to ($why)")
         return 1
     }
+    clear_old()
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a.clone()) }
+    let c = choices()
+    // A new version that was brought since takes its place now, before anybody speaks.
+    if c.renews && fresh().version.len() > 0 && !fresh().stuck {
+        dictation.reach.end()
+        if renew(args) { return 0 }
+        if dictation.reach.begin(true) is .Some(_) { return 1 }
+    }
     let font = std.enc.base64_decode_vec(ONEST_MEDIUM, .Standard) catch { _ => [] }
     dictation.reach.use_font(font)
     let .Some(ears) = open_ears() else { dictation.reach.end(); return 1 }
     let s = Stays {
-        ears: move ears, fetch: .None, pane: .None, c: choices(), ours: ours_of(dictation.reach.tongue()), hold: dictation.reach.Hold {}, bubble: Bubble {}
+        ears: move ears, fetch: .None, looks: .None, look_at: clock_ms() + (if quiet { 30000 } else { 3000 }), fresh: fresh(), renews: false, pane: .None, c, ours: ours_of(dictation.reach.tongue()), hold: dictation.reach.Hold {}, bubble: Bubble {}
         now: .Rests, until: 0, place: 0, app: "", since: 0, foreign: "", stuck: "", sent: "", last: (0, 0), leaves: false, noted: "", loudest: 0.0
     }
     note_down("started, $VERSION on ${system_name()}")
@@ -60,24 +75,29 @@ pub fn stay(quiet: bool) -> u8 needs { dictation.reach.Native, dictation.sound.N
     if s.c.keys.len() == 0 || !quiet && s.c.keys.len() > 0 { s.window("") }
     let frame = clock_ms()
     while !s.leaves {
-        let wait: u32 = if s.bubble.hurries() { 7 } else if s.bubble.lives() { 16 } else if s.fetch is .Some(_) || s.now == .Writes || s.sent.len() > 0 { 40 } else if s.pane is .Some(_) { 100 } else { 3600000 }
+        let wait: u32 = if s.bubble.hurries() { 7 } else if s.bubble.lives() { 16 } else if s.fetch is .Some(_) || s.now == .Writes || s.sent.len() > 0 { 40 } else if s.pane is .Some(_) { 100 } else if s.looks is .Some(_) { 200 } else if s.c.renews { std.num.clamp(s.look_at.saturating_sub(clock_ms()), 50, HOUR).to_u32() } else { 3600000 }
         let (what, at) = dictation.reach.next(wait)
         s.happens(what, at)
         s.hears_ears()
         s.hears_fetch()
         s.hears_pane()
+        s.hears_looks()
         let t = clock_ms()
         if s.until > 0 && t >= s.until { s.until = 0; if s.now == .Asks { s.now = .Rests; s.stuck = "" }; s.bubble.close() }
         if s.bubble.lives() { s.bubble.step((t - frame).to_f32() / 1000.0) }
         frame = t
     }
     note_down("left")
+    let wanted = s.renews
     s.leave()
+    // Without `--quiet`: its window opens again, as a sign that it went well.
+    if wanted && !renew([]) { open_page(); open_again() }
     0
 }
 
 fn Stays.leave(move s: Stays) needs { dictation.reach.Native, std.sys.Process } {
-    let Stays { ears, fetch, pane, .. } = move s
+    let Stays { ears, fetch, looks, pane, .. } = move s
+    match move looks { .Some(l) => l.end(), .None => {} }
     match move fetch { .Some(f) => f.end(), .None => {} }
     shut(move pane)
     ears.close()
@@ -87,11 +107,12 @@ fn Stays.leave(move s: Stays) needs { dictation.reach.Native, std.sys.Process } 
 /// The keys and the menu follow the choices.
 fn Stays.settle(mut s: Stays) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, dictation.reach.Native } {
     s.hold = dictation.reach.Hold { one_press: s.c.one_press }
+    if !s.bubble.lives() { s.bubble.calm = s.c.is_calm() }
     if s.c.keys.len() > 0 { dictation.reach.hold(s.c.keys) }
     let heard = "keys ${s.c.keys}, ${if dictation.reach.allowed() { "allowed" } else { "not allowed: Accessibility is off" }}"
     if heard != s.noted { note_down(heard); s.noted = heard.clone() }
     let o = s.ours
-    dictation.reach.set_menu("$NAME\n${if dictation.reach.allowed() { o.say("Ouvrir", "Open") } else { o.say("Autoriser la touche…", "Allow the key…") }}\n${o.say("Réglages", "Settings")}\n\n${o.say("Copier la dernière dictée", "Copy the last dictation")}\n${o.say("Écrire encore la dernière dictée", "Paste the last dictation again")}\n\n${o.say("Quitter", "Quit")}")
+    dictation.reach.set_menu("$NAME\n${if dictation.reach.allowed() { o.say("Ouvrir", "Open") } else { o.say("Autoriser la touche…", "Allow the key…") }}\n${o.say("Réglages", "Settings")}\n\n${o.say("Copier la dernière dictée", "Copy the last dictation")}\n${o.say("Écrire encore la dernière dictée", "Paste the last dictation again")}\n\n${o.say("Quitter", "Quit")}${if s.fresh.version.len() > 0 { "\n\n${o.say("Mettre à jour vers ${s.fresh.version}", "Update to ${s.fresh.version}")}" } else { "" }}")
 }
 
 fn Stays.window(mut s: Stays, page: str) needs { std.sys.Env, std.sys.Process, std.os.Libc } {
@@ -131,6 +152,7 @@ fn Stays.happens(mut s: Stays, what: dictation.reach.Happened, at: u64) needs { 
                     if last_said() is .Some(d) { s.place = dictation.reach.front(); s.write(d.text) }
                 }
                 7 => s.leaves = true
+                9 => { s.renews = true; s.leaves = true }
                 _ => {}
             }
             return
@@ -158,6 +180,8 @@ fn Stays.happens(mut s: Stays, what: dictation.reach.Happened, at: u64) needs { 
             note_down("key down")
             s.loudest = 0.0
             icon(true)
+            // The system may have been told since.
+            s.bubble.calm = s.c.is_calm()
             s.bubble.say(Says { text: s.ours.say("Je t'écoute", "Listening") })
         }
         .Finish => { if s.now != .Hears { return }; s.now = .Writes; s.since = clock_ms() - s.since; note_down("key up after ${s.since} ms"); let _ = s.ears.ask(.End); icon(false); s.bubble.let_go(); dictation.reach.aim(false) }
@@ -307,6 +331,32 @@ fn Stays.hears_fetch(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, 
     let _ = s.ears.ask(.Again { language: code, model: s.c.model.clone(), have: there() })
 }
 
+/// Once a day, and only if the person lets it.
+fn Stays.hears_looks(mut s: Stays) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, dictation.reach.Native } {
+    if s.looks is .None {
+        if !s.c.renews || clock_ms() < s.look_at { return }
+        s.look_at = clock_ms() + HOUR
+        let none = std.mem.replace(mut s.looks, look_for_newer())
+        match move none { .Some(l) => l.end(), .None => {} }
+        return
+    }
+    let seen: Option<Seen> = .None
+    if s.looks is .Some(l) { if move l.news.try_recv() is .Ok(x) { seen = .Some(move x) } }
+    let .Some(x) = move seen else { return }
+    let old = std.mem.replace(mut s.looks, .None)
+    match move old { .Some(l) => l.end(), .None => {} }
+    match x {
+        .Same => s.look_at = clock_ms() + DAY
+        .Ready => {
+            s.look_at = clock_ms() + DAY
+            let was = s.fresh.version.clone()
+            s.fresh = fresh()
+            if s.fresh.version != was { note_down("${s.fresh.version} is here"); s.settle() }
+        }
+        .Failed(why) => note_down("looked for a new version: $why")
+    }
+}
+
 /// What the window says: `quiet` while it takes the keys itself, `loud` after; `again` when the choices changed.
 fn Stays.hears_pane(mut s: Stays) needs { std.sys.Clock, dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let p = match move std.mem.replace(mut s.pane, .None) { .Some(p) => move p, .None => return }
@@ -328,6 +378,7 @@ fn Stays.hears_pane(mut s: Stays) needs { std.sys.Clock, dictation.reach.Native,
             "loud" => { s.c = choices(); s.settle() }
             "again" => { s.c = choices(); s.settle() }
             "quit" => s.leaves = true
+            "renew" => { s.renews = true; s.leaves = true }
             // Its reader of our words ends with them.
             "bye" => p.child.close_stdin()
             _ => {}

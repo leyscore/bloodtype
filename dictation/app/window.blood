@@ -21,7 +21,7 @@ enum Room { Said, Text, Tongues, Model, Tune }
 @derive(Copy, Eq)
 enum List { None, Microphone, Kept, Letters, Board }
 @derive(Copy, Eq)
-enum Flip { Live, Sounds, Boot, OnePress, Hush, Tidy, Mend, Small, NoStop, AsHeard }
+enum Flip { Live, Sounds, Boot, OnePress, Hush, Tidy, Mend, Small, NoStop, AsHeard, Renews, Calm }
 
 enum Msg {
     Beat
@@ -36,6 +36,8 @@ enum Msg {
     UseModel(str), BringModel(str), KeepModel(str), UseLent, DropModel(str), StopModel, Facts(str)
     Show(List), Pick(str), More
     Allow, CopyLog
+    /// The window only, or all of the app.
+    Close, Quit, Renew
 }
 
 linear struct Win {
@@ -81,6 +83,10 @@ linear struct Win {
     diary: Vec<Said>, diary_at: i64, looked: f32, most: u64
     offer_list: Vec<(str, str, u64)>, packs_here: Vec<(str, str, u64)>, zone: i64
     trial: str
+    /// Few effects.
+    calm: bool
+    /// The new version that is here.
+    fresh: Fresh
     microphones: Vec<str>, boots: bool, now: i64
     taps: u32
     /// The voice, as it is drawn: how loud it was, the newest first, what came and is not drawn yet, the time since the
@@ -133,14 +139,16 @@ pub fn window(page: str) -> u8 needs { dictation.reach.Native, dictation.sound.N
         c, ours, step: .Home, back: false, t: 0.0, all: 0.0, w: 900.0, h: 600.0, k: 1.0, head: "", sub: "", n: 0, signs: [], shown: [], worth: .More, sel: [], down: []
         board: dictation.art.Keyboard { room: dictation.art.room() }, board_at: 0.0, keys_picture: dictation.art.Picture {}, keys_image: ui.ImageId.none(), keys_new: false, keys_part: [], keys_k: 0.0
         pool: Pool {}, pool_image: ui.ImageId.none(), pool_new: false, logo: ui.ImageId.none(), white_logo: ui.ImageId.none(), hold: dictation.reach.Hold {}, ears: .None, fetch: .None, got: 0.0, fetching: "", fetch_failed: false, basics: false, bringing: "", opened: " ", models_here: [], lent: [], lent_at: 0, hears: false, waits: false, allowed: true
-        foreign: "", phrase: "", tongue: "", seek: "", room: page_of(page), list: .None, look: "", raw: 0, copied: 0, going: 0, diary: [], diary_at: 0, looked: 0.0, most: 60, offer_list: [], packs_here: [], zone: dictation.reach.zone(), trial: "", microphones: [], boots: false, now: 0, taps: 7, waves: [], coming: [], wave_at: 0.0, graph: 0.0, dropped: 0.0, known: -1.0, heard_in: "", leaves: false, says: []
+        foreign: "", phrase: "", tongue: "", seek: "", room: page_of(page), list: .None, look: "", raw: 0, copied: 0, going: 0, diary: [], diary_at: 0, looked: 0.0, most: 60, offer_list: [], packs_here: [], zone: dictation.reach.zone(), trial: "", calm: false, fresh: fresh(), microphones: [], boots: false, now: 0, taps: 7, waves: [], coming: [], wave_at: 0.0, graph: 0.0, dropped: 0.0, known: -1.0, heard_in: "", leaves: false, says: []
     }
     s.sel = s.c.keys.clone()
+    s.calm = s.c.is_calm()
     if first { s.open_first() } else { s.go_home() }
     s.allowed = dictation.reach.allowed()
     let scene = ui.Scene.new<Msg>(900.0, 600.0)
     let last = std.sys.Clock.now()
     let was_seen = false
+    let was_calm = false
     wake(sh.host_handle())
     let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
     loop {
@@ -150,6 +158,7 @@ pub fn window(page: str) -> u8 needs { dictation.reach.Native, dictation.sound.N
                 let (w, h) = (scene.draft.width(), scene.draft.height())
                 let scale = match sh.window_display() { .Some(d) => d.scale, .None => 1.0 }
                 s.sized(w, h, if scale >= 1.0 && scale < 4.0 { scale } else { 1.0 })
+                if s.calm != was_calm { was_calm = s.calm; scene.prefer(if s.calm { .Reduced } else { .Full }) }
                 s.press_pictures(mut sh)
                 draw_window(s, mut scene.draft)
                 let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
@@ -183,6 +192,7 @@ pub fn window(page: str) -> u8 needs { dictation.reach.Native, dictation.sound.N
         }
     }
     sh.close()
+    if dictation.reach.quits() { tell_parent("quit") }
     dictation.reach.end()
     let Win { ears, fetch, .. } = move s
     match move ears { .Some(e) => e.close(), .None => {} }
@@ -301,7 +311,7 @@ fn Win.press_pictures(mut s: Win, mut sh: ui.Window) needs { ui.WindowHost, std.
         let home = s.step == .Home
         let w: f32 = if home { s.w - side_wide() } else { s.w }
         let h: f32 = if home { 196.0 } else { s.h }
-        let l = dictation.art.Liquid { w, h, k: if s.pool.flood > 0.02 { 0.75 } else { std.f32.min(s.k, 1.5) }, time: s.all, x, y, hw, hh, grow: s.pool.grow, flood: s.pool.flood, kick: s.pool.kick, edge: s.pool.edge, cut: s.pool.cut }
+        let l = dictation.art.Liquid { w, h, k: if s.pool.flood > 0.02 { 0.75 } else { std.f32.min(s.k, 1.5) }, time: if s.calm { 0.0 } else { s.all }, x, y, hw, hh, grow: s.pool.grow, flood: s.pool.flood, kick: s.pool.kick, edge: s.pool.edge, cut: s.pool.cut }
         for b in s.pool.balls { l.balls.push(dictation.art.Ball { x: b.x, y: b.y, r: b.r }) }
         if s.graph > 0.004 { l.bars = s.bars(); l.gx = x; l.gy = s.line_at(); l.gap = GAP; l.reach = 1.0 - 0.55 * s.graph }
         let p = l.paint(0.22)
@@ -387,9 +397,11 @@ fn Win.beat(mut s: Win, dt: f32) -> bool needs { std.os.Libc, dictation.reach.Na
             s.lent_at += 1
             if s.room == .Model && s.lent_at % 4 == 0 { s.lent = others() }
             s.count_packs()
+            if s.lent_at % 3 == 0 { s.fresh = fresh() }
         }
     }
     if s.step == .Open { s.opening(before_) }
+    if s.calm { s.pool.to_grow = 0.0; s.pool.to_kick = 0.0; s.pool.balls.clear() }
     // The keys on their way to us, and those that fall.
     let near = false
     for i in 0..s.board.caps.len() {
@@ -420,8 +432,9 @@ fn Win.beat(mut s: Win, dt: f32) -> bool needs { std.os.Libc, dictation.reach.Na
     }
     let some = s.board.move_on(dt)
     for k in some { s.keys_part.push(k) }
+    if s.calm { s.board.time = 0.0 }
     // Wherever keys stand near, they breathe a little: that is only for a voice, or the opening.
-    if near || (s.step == .Open || s.hears) && s.sees_keys() || some.len() > 0 && !s.board.board { s.keys_new = true }
+    if near || (s.step == .Open || s.hears && !s.calm) && s.sees_keys() || some.len() > 0 && !s.board.board { s.keys_new = true }
     s.move_graph(dt)
     // The liquid.
     if s.pool.to_grow > 0.0 || s.pool.grow > 0.0 {

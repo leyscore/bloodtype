@@ -638,6 +638,9 @@ uint64_t dictation_reach_tongue(uint8_t *to, uint64_t cap) {
 }
 
 // A window put away is not told of here.
+uint32_t dictation_reach_quits(void) { return 0; }
+// Each desktop has its own way to say it.
+uint32_t dictation_reach_calm(void) { return 0; }
 uint32_t dictation_reach_seen(void) { return 1; }
 
 int32_t dictation_reach_zone(void) { time_t t = time(NULL); struct tm l; localtime_r(&t, &l); return (int32_t)l.tm_gmtoff; }

@@ -545,6 +545,8 @@ static BOOL CALLBACK seen_one(HWND w, LPARAM seen) {
     *(uint32_t *)seen = 1;
     return FALSE;
 }
+uint32_t dictation_reach_quits(void) { return 0; }
+uint32_t dictation_reach_calm(void) { BOOL moves = TRUE; SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &moves, 0); return !moves; }
 uint32_t dictation_reach_seen(void) { uint32_t seen = 0; EnumWindows(seen_one, (LPARAM)&seen); return seen; }
 
 int32_t dictation_reach_zone(void) {

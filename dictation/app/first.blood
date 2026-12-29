@@ -14,6 +14,8 @@ fn Win.open_first(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.s
     let last = s.board.caps.len() - 1
     for i in 0..s.board.caps.len() { s.board.caps[i].hidden = i != last }
     s.prepare()
+    // No film for those who want few effects.
+    if s.calm { s.show_board(); s.to_keys() }
 }
 /// What tells languages comes first, while the key is chosen: 6 MB that everybody needs.
 fn Win.prepare(mut s: Win) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
@@ -97,7 +99,7 @@ fn Win.show_board(mut s: Win) {
     }
     s.board.board = true
     s.board.sunk = 0.0
-    s.board.dive = 1.0
+    s.board.dive = if s.calm { 0.0 } else { 1.0 }
     s.board_at = 0.0
     s.keys_new = true
 }
@@ -141,7 +143,7 @@ fn Win.clicked(mut s: Win, code: u8) {
 fn Win.take(mut s: Win) needs { std.sys.Process, std.os.Libc, dictation.reach.Native, dictation.sound.Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
     if s.step != .Key || s.c.system().worth(s.sel, s.ours) != .Good { return }
     if s.back { s.c.keys = s.sel.clone(); s.changed(); s.says.push("loud"); s.go_home(); return }
-    s.bring_near(false)
+    s.bring_near(s.calm)
     s.to_voice()
 }
 /// `there`: at once.

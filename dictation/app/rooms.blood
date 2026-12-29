@@ -59,6 +59,9 @@ fn Win.on(mut s: Win, move m: Msg) needs { std.os.Libc, dictation.reach.Native, 
             s.down.clear()
         }
         .Take => s.take()
+        .Close => s.leaves = true
+        .Quit => { s.says.push("quit"); s.leaves = true }
+        .Renew => { s.says.push("renew"); s.leaves = true }
         .CopyLog => { dictation.reach.copy(kept(LOG)); s.copied = LOG_COPIED; s.looked = 0.0 }
         .Allow => dictation.reach.ask_allowed()
         .Cancel => { s.says.push("loud"); let old = std.mem.replace(mut s.fetch, .None); match move old { .Some(f) => f.end(), .None => {} }; s.go_home() }
@@ -109,6 +112,8 @@ fn Win.on(mut s: Win, move m: Msg) needs { std.os.Libc, dictation.reach.Native, 
                 .Boot => { dictation.reach.open_with_computer(!s.boots); s.boots = dictation.reach.opens_with_computer(); return }
                 .OnePress => s.c.one_press = !s.c.one_press
                 .Hush => s.c.hush = !s.c.hush
+                .Calm => { s.c.calm = if s.calm { "no" } else { "yes" }; s.calm = !s.calm }
+                .Renews => s.c.renews = !s.c.renews
                 .AsHeard => s.c.as_heard = !s.c.as_heard
                 _ => s.c.manner = turned(s.c.manner, f)
             }
@@ -232,6 +237,13 @@ fn draw_home(s: Win, mut v: ui.View<Msg>) {
             }
             v.space()
             let low = words(mut v, 13.0, PLAIN, MUTE)
+            if s.fresh.version.len() > 0 {
+                let t = words(mut v, 13.0, STRONG, INK)
+                v.col("fresh", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets { left: 10.0, right: 10.0, bottom: 14.0 } }) { mut v =>
+                    v.text("t", if s.fresh.stuck { o.say("Version ${s.fresh.version} disponible", "Version ${s.fresh.version} is out") } else { o.say("Version ${s.fresh.version} prête", "Version ${s.fresh.version} ready") }, t)
+                    soft_button(mut v, "b", if s.fresh.stuck { o.say("Télécharger", "Download") } else { o.say("Mettre à jour", "Update") }, .Renew)
+                }
+            }
             v.col("low", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("t", o.say("Ta voix reste sur cet ordinateur.", "Your voice stays on this computer."), low) }
             }
         }
@@ -579,10 +591,18 @@ fn draw_tune(s: Win, mut v: ui.View<Msg>) {
         choice(s, mut v, "mic", o.say("Micro", "Microphone"), "", .Microphone, s.c.microphone, mics)
         on_off(mut v, "live", o.say("Montrer mes mots pendant que je parle", "Show words while I speak"), "", s.c.live, .Turn(.Live))
         on_off(mut v, "hush", o.say("Baisser la musique pendant que je parle", "Lower music while I speak"), o.say("Le volume revient tout seul après.", "The volume comes back on its own."), s.c.hush, .Turn(.Hush))
+        on_off(mut v, "calm", o.say("Réduire les effets", "Reduce effects"), o.say("La bulle reste en place et le sang ne bouge plus.", "The bubble stays put and the blood stops moving."), s.calm, .Turn(.Calm))
         part(mut v, "p2", "Bloodtype")
         let kept_: Vec<(str, str)> = [("7", o.say("7 jours", "7 days")), ("30", o.say("30 jours", "30 days")), ("365", o.say("Un an", "1 year")), ("-1", o.say("Toujours", "Always")), ("0", o.say("Jamais", "Never"))]
         choice(s, mut v, "kept", o.say("Garder mes dictées", "Keep dictations"), o.say("Sur cet ordinateur seulement.", "Only on this computer."), .Kept, "${s.c.kept}", kept_)
         on_off(mut v, "boot", o.say("Ouvrir avec l'ordinateur", "Open at login"), match system_here() { .Mac => o.say("Il reste en haut, dans la barre de menus.", "It stays in the menu bar."), _ => o.say("Il reste discret, près de l'horloge.", "It stays out of the way, near the clock.") }, s.boots, .Turn(.Boot))
+        on_off(mut v, "renews", o.say("Mises à jour automatiques", "Automatic updates"), o.say("Tu as la version $VERSION. GitHub est consulté une fois par jour.", "You have version $VERSION. GitHub is checked once a day."), s.c.renews, .Turn(.Renews))
+        line(mut v, "end", o.say("Fermer Bloodtype", "Close Bloodtype"), o.say("Cacher garde tes touches actives. Quitter arrête tout.", "Hide keeps your keys working. Quit stops everything.")) { mut v =>
+            v.row("k", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                soft_button(mut v, "hide", o.say("Cacher", "Hide"), .Close)
+                soft_button(mut v, "quit", o.say("Quitter", "Quit"), .Quit)
+            }
+        }
         part(mut v, "p3", o.say("Clavier dessiné", "Keyboard shown"))
         let boards: Vec<(str, str)> = [("", o.say("Celui de cet ordinateur", "Same as this computer")), ("windows", "Windows"), ("mac", "Mac"), ("linux", "Linux")]
         choice(s, mut v, "board", o.say("Système", "System"), "", .Board, s.c.board, boards)

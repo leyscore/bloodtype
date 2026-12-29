@@ -59,6 +59,10 @@ uint32_t dictation_reach_letter(uint32_t key);
 uint64_t dictation_reach_tongue(uint8_t *to, uint64_t cap);
 // Whether a window of this program can be seen: neither covered, nor put away, nor behind the lock of the screen.
 uint32_t dictation_reach_seen(void);
+// Whether the window went because the whole app was asked to quit, and not only closed: a Mac tells them apart.
+uint32_t dictation_reach_quits(void);
+// Whether the person asked the system for fewer movements.
+uint32_t dictation_reach_calm(void);
 // Seconds between the clock on the wall here and the one of Greenwich.
 int32_t dictation_reach_zone(void);
 // Whether the app opens with the computer. `set`: 0 no, 1 yes, 2 only asks. Answers how it is then.

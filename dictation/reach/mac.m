@@ -249,20 +249,37 @@ static void read_events(void) {
     method_setImplementation(m, (IMP)next_read);
 }
 
-// The window leaves alone: the keys still answer. Its menu says so, or who quits there would believe that all is closed.
-static void name_quit(void) {
+// The window is a process of its own. Closed, it leaves alone and the keys still answer; quit, from the Dock, its menu or the
+// system, all of Bloodtype leaves. Both end the same way for the window: what was asked is seen here.
+static bool quits;
+static NSApplicationTerminateReply (*should_quit)(id, SEL, NSApplication *);
+static NSApplicationTerminateReply quit_asked(id me, SEL name, NSApplication *app) { quits = true; return should_quit(me, name, app); }
+static void (*quit_line)(id, SEL, id);
+static void quit_chosen(id me, SEL name, id from) { quits = true; quit_line(me, name, from); }
+static void see_quit(void) {
+    if (should_quit) return;
+    Class c = NSClassFromString(@"UiAppDelegate");
+    Method a = class_getInstanceMethod(c, @selector(applicationShouldTerminate:)), b = class_getInstanceMethod(c, NSSelectorFromString(@"cmdQuit:"));
+    if (!a || !b) return;
+    should_quit = (typeof(should_quit))method_setImplementation(a, (IMP)quit_asked);
+    quit_line = (typeof(quit_line))method_setImplementation(b, (IMP)quit_chosen);
+    // The menu says both, once it is there.
     __block id seen = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n;
         NSMenu *app = NSApp.mainMenu.itemArray.firstObject.submenu;
+        bool french = [NSLocale.preferredLanguages.firstObject hasPrefix:@"fr"];
         for (NSMenuItem *i in app.itemArray) {
             if (![i.keyEquivalent isEqualToString:@"q"]) continue;
-            i.title = [NSLocale.preferredLanguages.firstObject hasPrefix:@"fr"] ? @"Fermer la fenêtre, Bloodtype reste actif" : @"Close Window, Keep Bloodtype Running";
+            if (french) i.title = @"Quitter Bloodtype";
+            [app insertItemWithTitle:french ? @"Garder seulement dans la barre de menus" : @"Keep Only in Menu Bar" action:@selector(performClose:) keyEquivalent:@"" atIndex:[app indexOfItem:i]];
             [NSNotificationCenter.defaultCenter removeObserver:seen];
             seen = nil;
             return;
         }
     }];
 }
+uint32_t dictation_reach_quits(void) { return quits; }
+uint32_t dictation_reach_calm(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
 
 int32_t dictation_reach_start(uint32_t with_bar) {
     if (R.running) return REACH_DONE;
@@ -271,7 +288,7 @@ int32_t dictation_reach_start(uint32_t with_bar) {
             // The window's own process: only what is typed in it, which needs no permission.
             [NSApplication sharedApplication];
             read_events();
-            name_quit();
+            see_quit();
             R.running = true;
             return REACH_DONE;
         }

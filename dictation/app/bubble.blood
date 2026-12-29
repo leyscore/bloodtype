@@ -30,6 +30,9 @@ pub struct Says { pub text: str = "", pub button: str = "", pub cross: bool = fa
 
 pub struct Bubble {
     pub open: bool = false
+    /// Nothing flies nor waves: it comes and goes in its place. How much of it is seen then.
+    pub calm: bool = false
+    seen: f32 = 0.0
     says: Says = Says {}
     /// Its middle and width now, and how fast they change.
     y: f32 = 160.0, vy: f32 = 0.0, w: f32 = 70.0, vw: f32 = 0.0, h: f32 = 54.0
@@ -64,7 +67,7 @@ pub fn Bubble.say(mut b: Bubble, s: Says) needs { dictation.reach.Native } {
 }
 pub fn Bubble.close(mut b: Bubble) { b.open = false; b.gone = HELD; b.goal = .None; b.air = 0.0 }
 /// The keys were let go: a drop again, that waits for the words.
-pub fn Bubble.let_go(mut b: Bubble) { if b.open { b.gone = 0.0; b.was = b.w; b.goal = .None; b.air = 0.0 } }
+pub fn Bubble.let_go(mut b: Bubble) { if b.open && !b.calm { b.gone = 0.0; b.was = b.w; b.goal = .None; b.air = 0.0 } }
 /// The words are here: it goes where they are written. `to`: pixels from the middle of the bottom of the screen.
 pub fn Bubble.fly(mut b: Bubble, to: Option<(i32, i32)>) {
     if b.gone < 0.0 { b.close(); return }
@@ -74,7 +77,7 @@ pub fn Bubble.fly(mut b: Bubble, to: Option<(i32, i32)>) {
 /// Whether it moves too fast for a picture to be missed.
 pub fn Bubble.hurries(b: Bubble) -> bool { b.gone >= 0.0 }
 /// How loud the voice is.
-pub fn Bubble.hear(mut b: Bubble, level: f32) { b.kick = std.f32.max(b.kick, level) }
+pub fn Bubble.hear(mut b: Bubble, level: f32) { if !b.calm { b.kick = std.f32.max(b.kick, level) } }
 /// Whether it moves, or shows at all.
 pub fn Bubble.lives(b: Bubble) -> bool { b.open || b.shown }
 
@@ -96,6 +99,7 @@ fn Bubble.wide(b: Bubble) -> f32 {
 /// A moment later, `dt` seconds: moves and shows it.
 pub fn Bubble.step(mut b: Bubble, dt: f32) needs { dictation.reach.Native, std.tasks.Tasks } {
     if !b.lives() { return }
+    if b.calm { b.stay_still(dt); return }
     if b.gone >= 0.0 && b.gone + dt >= SHRINKS && b.goal is .Some(to) { b.fly_on(to, dt); return }
     let left = std.f32.min(dt, 0.1)
     // The springs are stiff: small steps.
@@ -125,6 +129,25 @@ pub fn Bubble.step(mut b: Bubble, dt: f32) needs { dictation.reach.Native, std.t
     b.shown = true
     let p = b.paint()
     dictation.reach.show_over(p.px, p.w, p.h, b.open && b.gone < 0.0 && (b.button.w > 0 || b.says.cross), (0, 0))
+}
+
+/// The same without its liquid: it is there or not, and only as wide as its words.
+fn Bubble.stay_still(mut b: Bubble, dt: f32) needs { dictation.reach.Native, std.tasks.Tasks } {
+    b.seen = std.f32.clamp(b.seen + (if b.open { dt } else { 0.0 - dt }) / 0.12, 0.0, 1.0)
+    if !b.open && b.seen <= 0.0 { b.shown = false; dictation.reach.hide_over(); return }
+    // Drawn once more only when it says something else.
+    if b.open && b.seen >= 1.0 && b.shown && b.kick == 0.0 { return }
+    b.y = HIGH - RESTS
+    b.h = TALL
+    if b.open { b.w = b.wide() }
+    b.time = 0.0
+    b.shown = true
+    let up = b.kick
+    b.kick = 0.0
+    let p = b.paint()
+    b.kick = if b.seen < 1.0 { up } else { 0.0 }
+    if b.seen < 1.0 { for i in 0..p.px.len() { p.px[i] = (p.px[i].to_f32() * b.seen + 0.5).to_u8() } }
+    dictation.reach.show_over(p.px, p.w, p.h, b.open && (b.button.w > 0 || b.says.cross), (0, 0))
 }
 
 /// From 0 to 1, slow at both ends.
