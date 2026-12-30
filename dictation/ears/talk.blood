@@ -1,0 +1,130 @@
+//! Who says what: the words of a recognizer, given to the people `ears.who` heard.
+namespace ears.talk
+
+const PEOPLE: u64 = ears.who.PEOPLE
+
+/// Hundredths of a second.
+fn at(t: f64) -> u64 { if t > 0.0 { (t * 100.0).to_u64() } else { 0 } }
+
+/// How little each person was heard around the word (0 to 1).
+fn silent(chances: [f32], w: ears.text.Word, late: f64) -> [f32; 8] {
+    let n = chances.len() / PEOPLE
+    let a = std.num.min(at(w.t - late - 0.1), if n > 4 { n - 4 } else { 0 })
+    let b = std.num.min(std.num.max(at(w.tw - late + 0.1), a + 4), n)
+    let out = [1.0f32; 8]
+    for i in a..b { for k in 0..PEOPLE { out[k] -= chances[i * PEOPLE + k] / (b - a).to_f32() } }
+    out
+}
+
+/// What it costs to say that another person goes on, but after the end of a sentence: half a word. People mostly
+/// change there, and when a word was said is only known to a tenth of a second or so.
+const CHANGE: f32 = 0.5
+
+/// Who says each word: the likeliest people one after the other, over all the words. `late`: how long after its sound
+/// a word is said to be.
+pub fn who_says(words: [ears.text.Word], late: f64, chances: [f32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if words.len() == 0 { return out }
+    let cost = silent(chances, words[0], late)
+    // for each word but the first, who came before each person
+    let came: Vec<[u64; 8]> = []
+    for i in 1..words.len() {
+        let best: u64 = 0
+        for k in 0..PEOPLE { if cost[k] < cost[best] { best = k } }
+        let w = words[i - 1].w.clone()
+        let ends = w.ends_with(".") || w.ends_with("?") || w.ends_with("!") || w.ends_with("…") || w.ends_with("。") || w.ends_with("？")
+        let other = cost[best] + if ends { 0.0 } else if w.ends_with(",") { CHANGE / 2.0 } else { CHANGE }
+        let from = [0u64; 8]
+        let here = silent(chances, words[i], late)
+        for k in 0..PEOPLE {
+            from[k] = if cost[k] <= other { k } else { best }
+            cost[k] = cost[k].min(other) + here[k]
+        }
+        came.push(from)
+    }
+    let k: u64 = 0
+    for j in 0..PEOPLE { if cost[j] < cost[k] { k = j } }
+    out.push(k)
+    let i = came.len()
+    while i > 0 {
+        i -= 1
+        k = came[i][k]
+        out.push(k)
+    }
+    out.reverse()
+    out
+}
+
+/// With a recognizer that says when each word is said.
+pub fn by_words(words: [ears.text.Word], late: f64, chances: [f32], show: [ears.text.Word] -> str) -> Vec<ears.any.Line> {
+    let out: Vec<ears.any.Line> = []
+    let who = who_says(words, late, chances)
+    let a: u64 = 0
+    for i in 1..words.len() + 1 {
+        if i < words.len() && who[i] == who[a] { continue }
+        if a < words.len() {
+            out.push(ears.any.Line { who: who[a] + 1, from: (words[a].t - late).max(0.0), to: (words[i - 1].tw - late).max(0.0), words: show(words[a..i]) })
+        }
+        a = i
+    }
+    out
+}
+
+/// A person who stops for less than this (1 s) is not cut there.
+const PAUSE: u64 = 100
+/// What is heard before a turn and after it (0.1 s).
+const EDGE: u64 = 10
+/// The most that is heard of a person who started while another was still speaking (1 s): with more, the other one is
+/// written twice.
+const EARLY: u64 = 100
+
+/// A part of the sound to write by itself: who has the floor from one hundredth of a second to another, and the frames of 40 ms
+/// to hear for it.
+pub struct Part { pub who: u64, pub from: u64, pub to: u64, pub a: u64, pub b: u64 }
+
+/// The sound, cut where people change; and at a breath (0.3 s) in what one person says for longer than `most`, when it is not 0.
+pub fn parts(chances: [f32], most: u64) -> Vec<Part> {
+    let floor = ears.who.floor(chances)
+    let turns = ears.who.turns(chances)
+    let out: Vec<Part> = []
+    for i in 0..floor.len() {
+        if floor[i] is .Some(k) {
+            let n = out.len()
+            let goes_on = n > 0 && out[n - 1].who == k && i - out[n - 1].to < PAUSE && !(most > 0 && i - out[n - 1].to >= BREATH && out[n - 1].to - out[n - 1].from >= most)
+            if goes_on { out[n - 1].to = i + 1 } else { out.push(Part { who: k, from: i, to: i + 1, a: 0, b: 0 }) }
+        }
+    }
+    for i in 0..out.len() {
+        let c = out[i]
+        // it may have started while another was still speaking
+        let from = c.from
+        for t in turns { if t.who == c.who && t.from < c.from && t.to > c.from && (i == 0 || out[i - 1].who != c.who) { from = std.num.max(t.from, if c.from > EARLY { c.from - EARLY } else { 0 }) } }
+        out[i].a = (if from > EDGE { from - EDGE } else { 0 }) / 4
+        out[i].b = (c.to + EDGE + 3) / 4
+    }
+    out
+}
+const BREATH: u64 = 30
+
+/// With one that does not: the sound is cut where people change, and each part is written by itself.
+pub fn by_pieces(chances: [f32], write: [(u64, u64)] -> Vec<str>) -> Vec<ears.any.Line> {
+    let all = parts(chances, 0)
+    let pieces: Vec<(u64, u64)> = []
+    for p in all { pieces.push((p.a, p.b)) }
+    lines_of(all, write(pieces))
+}
+
+/// The parts and what is said in each, a line each time another person goes on.
+pub fn lines_of(all: [Part], said: [str]) -> Vec<ears.any.Line> {
+    let out: Vec<ears.any.Line> = []
+    for i in 0..all.len() {
+        if said[i] == "" { continue }
+        let n = out.len()
+        let (from, to) = (all[i].from.to_f64() / 100.0, all[i].to.to_f64() / 100.0)
+        if n > 0 && out[n - 1].who == all[i].who + 1 {
+            out[n - 1].words = "${out[n - 1].words} ${said[i]}"
+            out[n - 1].to = to
+        } else { out.push(ears.any.Line { who: all[i].who + 1, from, to, words: said[i].clone() }) }
+    }
+    out
+}

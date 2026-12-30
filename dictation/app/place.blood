@@ -2,7 +2,7 @@
 namespace dictation.app
 
 // The one of `tools/mac-app.sh` too.
-pub const VERSION: str = "0.1.2"
+pub const VERSION: str = "0.2.0"
 
 pub const NAME: str = "Bloodtype"
 
@@ -30,10 +30,14 @@ pub struct Choices {
     pub kept: i64 = 30
     /// Words are shown while they are said.
     pub live: bool = true
+    /// When several people speak, each line begins with who does.
+    pub people: bool = false
     /// Fewer effects: `yes`, `no`, or as the system says.
     pub calm: str = ""
     /// Those of the keys, the buttons and the opening.
     pub sounds: bool = true
+    /// A small drop is heard as the microphone opens.
+    pub drop: bool = true
     /// What the computer plays is lowered while somebody speaks.
     pub hush: bool = true
     /// The keyboard that is drawn: a language and a system, empty for those of this computer.
@@ -41,6 +45,8 @@ pub struct Choices {
     pub board: str = ""
     /// What is heard wrong, and what to write instead.
     pub mends: Vec<Mend> = []
+    /// What was just written is looked at again in its app, to learn what the person puts right.
+    pub learns: bool = false
     pub manner: Manner = Manner {}
     /// Apps that have their own manner.
     pub places: Vec<Place> = []
@@ -100,7 +106,7 @@ fn part_of_word(s: str, at: u64) -> bool {
 
 test "choices written by an older version stay" {
     let c = std.json.decode<Choices>("{\"keys\":[228],\"clicks\":false,\"speaks\":\"fr\"}") catch { _ => Choices {} }
-    assert c.keys == [228u8] && c.sounds
+    assert c.keys == [228u8] && c.sounds && c.drop
 }
 
 test "a name heard wrong is mended, whole words only" {

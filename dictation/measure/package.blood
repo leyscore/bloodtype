@@ -1,0 +1,7 @@
+/// Measures, not part of the app.
+Package {
+    name: "dictation.measure"
+    entry: "dictation.measure.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
+    deps: [Dep { name: "ears", caps: [.Fs, .Clock, .Scheduler], allow_ffi: true }, Dep { name: "dictation.art", caps: [.Scheduler] }]
+}

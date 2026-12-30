@@ -8,16 +8,14 @@ const SR: i64 = 16000
 const FR: i64 = 640
 /// Sound heard again before the open sentence.
 const CTX: i64 = 64000
-/// Quiet frames that make a pause (0.32 s).
-const PAUSE: i64 = 8
+/// Quiet frames after which the sentence is heard again (80 ms): when the speaker is done, nothing is left to do.
+const PAUSE: i64 = 2
 /// Quiet frames before asking whether the speaker has finished (0.24 s), and before asking again.
 const ASK: i64 = 6
 const ASK_AGAIN: i64 = 12
 /// The open sentence is heard again after this much new sound (0.32 s), or later on a slow machine.
 const REFRESH: i64 = 5120
-/// When nothing is shown before the end: a shorter pause is enough to hear the sentence again (0.2 s),
-/// and only four seconds without any pause.
-const PAUSE_SILENT: i64 = 5
+/// When nothing is shown before the end: only after four seconds without any pause.
 const REFRESH_SILENT: i64 = 64000
 /// Seconds to have heard after the end of a sentence before believing it.
 const SURE: f64 = 1.5
@@ -25,8 +23,8 @@ const SURE: f64 = 1.5
 const CAP: i64 = 320000
 /// The most sound the end-of-turn head hears (30 s).
 const TURN: i64 = 480000
-/// Silence added after the sound: the last word is only written once some is heard.
-const TAIL: u64 = 12800
+/// Silence added after the sound (0.4 s): the last word is only written once some is heard.
+pub const TAIL: u64 = 6400
 const BEAM: u64 = 4
 
 pub struct Models {
@@ -112,6 +110,9 @@ pub struct Session {
     /// The last settled words, that the first pass may write late.
     settled: Vec<End>,
     events: Vec<Event>,
+    /// How likely it is that the speaker had finished, from the last hearing alone, when it went up to the
+    /// last word.
+    likely: Option<f32>,
 }
 
 /// `langs`: the languages allowed, as places in the model; the first is assumed at the start.
@@ -121,7 +122,7 @@ pub fn Session.new(m: Models, langs: [u64]) -> Session {
         sound: Vec.new(), sound0: 0, speech: Vec.new(), pos: 0, open0: 0, open: Vec.new(), heard: 0, fresh: false, gap: 0.0,
         before: 0, known: 0, long: 0, vad_rest: Vec.new(), vad: ears.vad.State.new(), speaking: false, quiet: 0, spoke: false,
         done: false, unfinished: false, turn0: 0, last_end: 0.0, ended: true, shown: "", over: false, one_pass: false, silent: false,
-        live_secs: 0.0, live_sound: 0, ends: Vec.new(), old_ends: Vec.new(), settled: Vec.new(), events: Vec.new(),
+        live_secs: 0.0, live_sound: 0, ends: Vec.new(), old_ends: Vec.new(), settled: Vec.new(), events: Vec.new(), likely: .None,
     }
 }
 
@@ -155,7 +156,7 @@ pub fn Session.finish(mut s: Session, m: Models) -> Vec<Event> needs { std.tasks
     }
     s.over = true
     // nothing but quiet since the last hearing: its words are the last ones
-    if !(s.silent && !s.fresh && s.open.len() > 0) { s.hear_again(m) }
+    if s.fresh || s.open.len() + s.settled.len() == 0 { s.hear_again(m) }
     s.close_last(m)
     let n = s.open.len()
     let pos = s.pos
@@ -308,11 +309,14 @@ fn Session.hear_again(mut s: Session, m: Models) needs { std.tasks.Tasks, std.sy
     let b = s.pos / FR
     if s.pos - s.open0 < SR / 5 { return }
     let i = (a - s.sound0 / FR).to_u64()
-    let (x, map) = without_silence(s.sound[i * FR.to_u64()..], s.speech[if i < s.speech.len() { i } else { s.speech.len() }..], a)
+    let (x, map) = without_silence(s.sound[i * FR.to_u64()..], s.speech[if i < s.speech.len() { i } else { s.speech.len() }..], a, TAIL)
     s.long = map.len().to_i64() * FR
     if map.len() == 0 { return }
     let t0 = now()
-    let (tokens, heard) = m.asr.full_among(x, s.langs, BEAM)
+    let all = m.asr.full_among(x, s.langs, BEAM)
+    let heard = all.lang
+    s.keep_rows(m, all, map)
+    let tokens = all.tokens
     if heard is .Some(l) {
         if l != s.lang {
             s.lang = l
@@ -346,6 +350,22 @@ fn Session.hear_again(mut s: Session, m: Models) needs { std.tasks.Tasks, std.sy
     s.fresh = false
     s.known = s.tokens.len()
     s.settle_ended(m)
+}
+
+/// What the end-of-turn head says of a hearing, `ASK` frames after the last one with speech: the encoder
+/// has already heard them, with the silence added after the sound. `map`: the frames heard.
+fn Session.keep_rows(mut s: Session, m: Models, h: ears.model.Heard, map: [u64]) {
+    s.likely = .None
+    if h.n == 0 { return }
+    let i = map.len()
+    while i > 0 && !s.voiced_at(map[i - 1].to_i64()) { i -= 1 }
+    let n = std.num.min(i + 20, h.n)
+    s.likely = m.asr.finished_after(h.rows[..h.rows.len() / h.n * n], n, h.tokens)
+}
+
+fn Session.voiced_at(s: Session, frame: i64) -> bool {
+    let i = frame - s.sound0 / FR
+    i >= 0 && i < s.speech.len().to_i64() && s.speech[i.to_u64()]
 }
 
 /// Settles the first n open words; the sentence after them begins at sample `cut` and will be heard
@@ -408,7 +428,7 @@ fn Session.middle(s: Session, j: u64) -> i64 {
 /// The speaker has finished: the open sentence is settled, with a full stop if it has no mark.
 fn Session.end_sentence(mut s: Session, m: Models) needs { std.tasks.Tasks, std.sys.Clock } {
     let began = s.pos - s.quiet * FR
-    if s.fresh || s.heard < s.pos - FR { s.hear_again(m) }
+    if s.fresh { s.hear_again(m) }
     let l = m.asr.langs[s.lang]
     let o0 = secs(s.open0)
     let from = if s.open.len() > 0 { s.open[s.open.len() - 1].te + 0.04 } else { o0 }
@@ -425,6 +445,10 @@ fn Session.end_sentence(mut s: Session, m: Models) needs { std.tasks.Tasks, std.
 
 /// Has the speaker finished? Asked with the turn so far, and `silence` more frames.
 fn Session.finished(mut s: Session, m: Models, silence: i64) -> Option<f32> needs { std.tasks.Tasks } {
+    if !s.fresh && s.likely is .Some(p) {
+        s.events.push(.Turn(p))
+        return .Some(p)
+    }
     let turn = s.between(max(max(s.sound0, s.turn0), s.pos - TURN), s.pos)
     for _ in 0..silence * FR { turn.push(0.0) }
     let p = m.asr.finished(turn, s.lang)
@@ -482,8 +506,8 @@ fn Session.frame(mut s: Session, m: Models, x: [f32]) needs { std.tasks.Tasks, s
     s.speech.push(voiced)
     if voiced || s.tokens.len() > s.known { s.fresh = true }
     let since = s.pos - s.heard
-    let (pause, refresh) = if s.silent { (PAUSE_SILENT, REFRESH_SILENT) } else { (PAUSE, REFRESH) }
-    if s.fresh && since.to_f64() >= s.gap && (s.quiet >= pause || since >= refresh) { s.hear_again(m) }
+    let refresh = if s.silent { REFRESH_SILENT } else { REFRESH }
+    if s.fresh && since.to_f64() >= s.gap && (s.quiet >= PAUSE || since >= refresh) { s.hear_again(m) }
     s.show(m)
 }
 
@@ -512,9 +536,9 @@ fn Session.pause(mut s: Session, m: Models) needs { std.tasks.Tasks, std.sys.Clo
 }
 
 /// Frames of sound from frame `a` on, without most of their silence (`speech`: which frames hold some):
-/// 1 s is left before the first word, 1.6 s in a long pause, and 0.8 s is added at the end. The
+/// 1 s is left before the first word, 1.6 s in a long pause, and `tail` samples are added at the end. The
 /// sound, and which frame each of its frames was.
-pub fn without_silence(x: [f32], speech: [bool], a: i64) -> (Vec<f32>, Vec<u64>) {
+pub fn without_silence(x: [f32], speech: [bool], a: i64, tail: u64) -> (Vec<f32>, Vec<u64>) {
     let f = FR.to_u64()
     let n = x.len() / f
     let out = Vec.new<f32>()
@@ -536,6 +560,6 @@ pub fn without_silence(x: [f32], speech: [bool], a: i64) -> (Vec<f32>, Vec<u64>)
         ears.num.append(mut out, x[map[i] * f..(map[i] + 1) * f])
         map[i] += a.to_u64()
     }
-    for _ in 0..TAIL { out.push(0.0) }
+    for _ in 0..tail { out.push(0.0) }
     (out, map)
 }

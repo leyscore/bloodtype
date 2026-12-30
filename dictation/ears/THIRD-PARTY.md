@@ -39,6 +39,8 @@ made public:
 - **The way large tables are multiplied on a Mac's graphics card** (`ears/kernels.blood`): each thread reads its own
   values of an 8 by 8 block straight into the register that holds it. The idea, and which thread holds which values, come
   from the kernels of [Vein](https://github.com/aidengeungeun/vein), by Aiden Kim, MIT. The text of the kernels is ours.
+- **Telling people apart** (`ears/who.blood`): NVIDIA's Nemotron 3 Diarization, from its page and from the code published in
+  [transformers](https://github.com/huggingface/transformers) (Apache-2.0).
 - **Cohere's design**, in the code Cohere and Hugging Face published in
   [transformers](https://github.com/huggingface/transformers) (Apache-2.0).
 
@@ -84,6 +86,7 @@ They are **not** in this repository, nor in the program. They are read from wher
 | The voice detector (`silero_vad.onnx.gz`) | [Silero VAD](https://github.com/snakers4/silero-vad), Silero Team, in the same place | MIT |
 | TranscribePsy2 0.6B and 250M | [QVAC](https://huggingface.co/qvac) | Apache-2.0 |
 | Parakeet TDT 0.6B v2 and v3, Canary 1B v2 | NVIDIA, GGUF files by [handy-computer](https://huggingface.co/handy-computer) | CC BY 4.0 |
+| [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) | NVIDIA | OpenMDW-1.1 |
 | Cohere Transcribe 2 Nano | Cohere, GGUF file by handy-computer | Apache-2.0 |
 | Parakeet Ultra | Moondream, GGUF file by handy-computer | CC BY 4.0 |
 | Whisper | OpenAI, GGUF files by handy-computer | MIT for large-v3-turbo, Apache-2.0 for the others, as their pages say |

@@ -34,12 +34,12 @@ fn sound_in(b: [u8]) -> Vec<f32> {
     out
 }
 /// How a voice is to be heard, a line for each thing, then the files that are here.
-fn asked(language: str, model: str, have: Vec<str>, shows: bool) -> str { "$language\n$model\n${if shows { "shows" } else { "" }}\n${std.text.join(have, "\n")}" }
+fn asked(language: str, model: str, have: Vec<str>, shows: bool, people: bool) -> str { "$language\n$model\n${if shows { "shows" } else { "" }}${if people { " people" } else { "" }}\n${std.text.join(have, "\n")}" }
 
 fn tell(kind: Note, what: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(note(kind, std.bytes.of_str(what))) catch { _ => {} } }
 
 enum Heard {
-    Begin { language: str, model: str, have: Vec<str>, shows: bool }
+    Begin { language: str, model: str, have: Vec<str>, shows: bool, people: bool }
     Again { language: str, model: str, have: Vec<str> }
     Sound(Vec<f32>)
     End
@@ -87,7 +87,7 @@ fn read_parent(move r: Reader) needs { std.sys.Stdio } {
                     while l.len() < 3 { l.push("") }
                     let have: Vec<str> = []
                     for x in l[3..] { if x.len() > 0 { have.push(x.clone()) } }
-                    to.send(if kind == .Begin { .Begin { language: l[0].clone(), model: l[1].clone(), have, shows: l[2].len() > 0 } } else { .Again { language: l[0].clone(), model: l[1].clone(), have } })
+                    to.send(if kind == .Begin { .Begin { language: l[0].clone(), model: l[1].clone(), have, shows: l[2].contains("shows"), people: l[2].contains("people") } } else { .Again { language: l[0].clone(), model: l[1].clone(), have } })
                 }
                 .Sound => to.send(.Sound(sound_in(what)))
                 .End => to.send(.End)
@@ -144,6 +144,16 @@ struct Voicing {
     language: str = ""
     /// Whether its words are shown while they are said.
     shows: bool = true
+    /// Whether who speaks is to be told: the model that knows, what it heard of this voice, whether it heard two people or more,
+    /// and what each one said, a line each time another one speaks. Alone, nothing changes.
+    people: bool = false
+    who: Vec<ears.who.Who> = []
+    talk: Vec<ears.live.Talk> = []
+    many: bool = false
+    lines: str = ""
+    /// The keys were let go; and it was finished: nothing more is said.
+    ending: bool = false
+    over: bool = false
     have: Vec<str> = []
     sound: Vec<f32> = []
     /// Which voice this is, how much of it the language was asked about, whether an answer is due, and what it was.
@@ -160,6 +170,16 @@ fn Voicing.take(mut v: Voicing, language: str, dir: str) -> bool needs { std.sys
     v.language = language.clone()
     v.voice.clear()
     v.long.clear()
+    v.talk.clear()
+    v.many = false
+    v.over = false
+    v.lines = ""
+    if v.people && v.who.len() == 0 { v.who.push(try { ears.who.open("$dir/${who_pack().name}")? } catch { _ => { v.people = false; return v.take_voice(dir) } }) }
+    if v.people { v.talk.push(ears.live.Talk.new()) } else { v.who.clear() }
+    v.take_voice(dir)
+}
+fn Voicing.take_voice(mut v: Voicing, dir: str) -> bool needs { std.sys.Fs, ears.card.Cards, std.tasks.Tasks } {
+    let language = v.language.clone()
     if v.take_large(dir) { return true }
     let .Some(file) = pack_for(language, v.have) else { return false }
     if v.pack != file || v.models.len() == 0 {
@@ -191,15 +211,49 @@ fn Voicing.take_large(mut v: Voicing, dir: str) -> bool needs { std.sys.Fs, ears
 }
 fn Voicing.ready(v: Voicing) -> bool { v.voice.len() + v.long.len() > 0 }
 fn Voicing.hear(mut v: Voicing, x: [f32]) -> bool needs { ears.card.Cards, std.tasks.Tasks, std.sys.Clock } {
-    if v.long.len() > 0 { return v.long[0].hear(v.large[0], x) }
-    if v.voice.len() == 0 { return false }
-    v.voice[0].hear(v.models[0], x)
+    if !v.ready() { return false }
+    // Who said the very last words is looked at once, by `finish`.
+    if v.ending && v.talk.len() > 0 { v.talk[0].add(x) }
+    let looked = !v.ending && v.talk.len() > 0 && v.talk[0].hear(v.who[0], x, v.long.len() > 0)
+    if looked && v.talk[0].people() > 1 { v.many = true }
+    // A large model writes each person's part by itself then, and hears nothing twice.
+    let more = if v.voice.len() > 0 { v.voice[0].hear(v.models[0], x) } else if v.many { false } else { v.long[0].hear(v.large[0], x) }
+    if !v.many { return more }
+    // Words that nobody sees are written at the end.
+    (more || looked) && v.shows && v.tell_people(false)
 }
 fn Voicing.finish(mut v: Voicing) needs { ears.card.Cards, std.tasks.Tasks, std.sys.Clock } {
-    if v.long.len() > 0 { v.long[0].end(v.large[0]) }
+    if !v.ready() { return }
+    if v.talk.len() > 0 && !v.over && !v.talk[0].alone() { v.talk[0].end(v.who[0]); v.many = v.many || v.talk[0].people() > 1 }
+    if v.long.len() > 0 && !v.many { v.long[0].end(v.large[0]) }
     if v.voice.len() > 0 { let _ = v.voice[0].end(v.models[0]) }
+    if v.many && !v.over { let _ = v.tell_people(true) }
+    v.over = true
 }
-fn Voicing.words(v: Voicing) -> str { if v.long.len() > 0 { v.long[0].words() } else if v.voice.len() > 0 { v.voice[0].words() } else { "" } }
+/// What each person said. True: it is not what was there. `done`: nothing more will be said.
+fn Voicing.tell_people(mut v: Voicing, done: bool) -> bool needs { ears.card.Cards, std.tasks.Tasks } {
+    let t = v.talk.pop() ?? return false
+    let lines = if v.voice.len() > 0 {
+        let l = ears.voice.language_of(v.models[0], v.language) ?? 0
+        t.given(v.voice[0].timed(), v.models[0].asr.langs[l], done)
+    } else { t.lines({ x, ps => v.large[0].each(x, ps) }) }
+    v.talk.push(t)
+    let now = said_by(lines)
+    let new = now != v.lines
+    v.lines = now
+    new
+}
+fn Voicing.words(v: Voicing) -> str { if v.many { v.lines.clone() } else if v.long.len() > 0 { v.long[0].words() } else if v.voice.len() > 0 { v.voice[0].words() } else { "" } }
+
+/// A line each time another person speaks. One who was alone after all is not named.
+fn said_by(lines: [ears.any.Line]) -> str {
+    let alone = !lines.any({ l => l.who != 1 })
+    let out: Vec<str> = []
+    for l in lines { if l.words.trim().len() > 0 { out.push(if alone { l.words.trim().clone() } else { "$SPEAKER${l.who}: ${l.words.trim()}" }) } }
+    std.text.join(out, if alone { " " } else { "\n" })
+}
+/// Those that are sure, and on a last line what follows them and may still change. With several people nobody knows yet whose that is.
+fn Voicing.line(v: Voicing) -> str { "${v.words()}\n${if !v.many && v.long.len() == 0 && v.voice.len() > 0 { v.voice[0].guess() } else { "" }}" }
 
 fn serve(asks: std.sync.Receiver<Heard>, back: std.sync.Sink<Heard>, dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Threads, ears.card.Cards, std.tasks.Tasks } {
     let questions = std.sync.Channel.unbounded<Question>()
@@ -209,10 +263,12 @@ fn serve(asks: std.sync.Receiver<Heard>, back: std.sync.Sink<Heard>, dir: str) n
     loop {
         let a = asks.recv() catch { _ => break }
         match move a {
-            .Begin { language, model, have, shows } => {
+            .Begin { language, model, have, shows, people } => {
                 v.shows = shows
+                v.people = people
                 v.n += 1
                 v.sound.clear()
+                v.ending = false
                 v.asked = 0
                 v.asking = false
                 v.spoken = ""
@@ -226,10 +282,11 @@ fn serve(asks: std.sync.Receiver<Heard>, back: std.sync.Sink<Heard>, dir: str) n
             .Again { language, model, have } => {
                 v.have = move have
                 v.model = move model
+                v.ending = false
                 if v.take(language, dir) {
                     let all = v.sound.clone()
                     let at: u64 = 0
-                    while at < all.len() { let end = std.num.min(at + 8000, all.len()); if v.hear(all[at..end]) { tell(.Words, v.words()) }; at = end }
+                    while at < all.len() { let end = std.num.min(at + 8000, all.len()); if v.hear(all[at..end]) { tell(.Words, v.line()) }; at = end }
                     v.finish()
                     tell(.Done, "${v.language}\n${v.words()}")
                 } else { tell(.NoPack, "") }
@@ -272,7 +329,7 @@ fn Voicing.found(mut v: Voicing, n: u64, what: Option<(str, f32)>, dir: str) nee
     // It writes all of its languages without being told which.
     if knows && v.long.len() > 0 && !v.large[0].must_be_told() { v.language = code.clone(); return }
     if !knows && pack_for(code, v.have) is .None { if tongue_of(code) is .Some(_) { tell(.Foreign, code) }; return }
-    if v.take(code, dir) { let all = v.sound.clone(); if v.hear(all) { tell(.Words, v.words()) } }
+    if v.take(code, dir) { let all = v.sound.clone(); if v.hear(all) { tell(.Words, v.line()) } }
 }
 
 /// While the keys are held. True: to be finished; false: forgotten; `.None`: the app leaves.
@@ -296,7 +353,8 @@ fn listen(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Ch
         }
         if x.len() == 0 { continue }
         if v.sound.len() < LONGEST { for s in x { v.sound.push(s) } }
-        if v.hear(x) && !ending { tell(.Words, v.words()) }
+        v.ending = ending
+        if v.hear(x) && !ending { tell(.Words, v.line()) }
         if v.spoken.len() == 0 && !v.asking && v.asked < ENOUGH && v.sound.len() >= v.asked + STEP { v.question(questions, false) }
     }
     .Some(true)
@@ -310,6 +368,8 @@ fn finish(mut v: Voicing, asks: std.sync.Receiver<Heard>, questions: std.sync.Ch
         // What was asked on the way was about less than all of it.
         let last = false
         if !v.asking { last = !v.ready(); if last || v.asked < std.num.min(v.sound.len(), ENOUGH) { v.question(questions, last) } }
+        // Meanwhile the words are finished: most of the time the language is the one that was thought.
+        if v.voice.len() > 0 { v.finish() }
         while v.asking {
             match move asks.recv_timeout(3000000000) {
                 .Ok(.Found(n, what)) => {

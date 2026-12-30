@@ -33,6 +33,11 @@ linear struct Stays {
     foreign: str
     /// Words that could not be written.
     stuck: str
+    /// When what is being written was said; 0: it was written before.
+    said: i64
+    watched: Watched
+    /// What was just learned, while it can be taken back.
+    taught: Vec<Mend>
     /// Those that are being written; none: nothing is.
     sent: str
     /// Where and when the last words were written: the next ones begin after a space.
@@ -62,12 +67,12 @@ pub fn stay(quiet: bool) -> u8 needs { dictation.reach.Native, dictation.sound.N
         if renew(args) { return 0 }
         if dictation.reach.begin(true) is .Some(_) { return 1 }
     }
-    let font = std.enc.base64_decode_vec(ONEST_MEDIUM, .Standard) catch { _ => [] }
+    let font = unzipped(ONEST_MEDIUM)
     dictation.reach.use_font(font)
     let .Some(ears) = open_ears() else { dictation.reach.end(); return 1 }
     let s = Stays {
         ears: move ears, fetch: .None, looks: .None, look_at: clock_ms() + (if quiet { 30000 } else { 3000 }), fresh: fresh(), renews: false, pane: .None, c, ours: ours_of(dictation.reach.tongue()), hold: dictation.reach.Hold {}, bubble: Bubble {}
-        now: .Rests, until: 0, place: 0, app: "", since: 0, foreign: "", stuck: "", sent: "", last: (0, 0), leaves: false, noted: "", loudest: 0.0
+        now: .Rests, until: 0, place: 0, app: "", since: 0, foreign: "", stuck: "", said: 0, watched: Watched {}, taught: [], sent: "", last: (0, 0), leaves: false, noted: "", loudest: 0.0
     }
     note_down("started, $VERSION on ${system_name()}")
     s.settle()
@@ -75,15 +80,16 @@ pub fn stay(quiet: bool) -> u8 needs { dictation.reach.Native, dictation.sound.N
     if s.c.keys.len() == 0 || !quiet && s.c.keys.len() > 0 { s.window("") }
     let frame = clock_ms()
     while !s.leaves {
-        let wait: u32 = if s.bubble.hurries() { 7 } else if s.bubble.lives() { 16 } else if s.fetch is .Some(_) || s.now == .Writes || s.sent.len() > 0 { 40 } else if s.pane is .Some(_) { 100 } else if s.looks is .Some(_) { 200 } else if s.c.renews { std.num.clamp(s.look_at.saturating_sub(clock_ms()), 50, HOUR).to_u32() } else { 3600000 }
+        let wait: u32 = if s.bubble.hurries() { 7 } else if s.bubble.lives() { std.num.max(1, 16u64.saturating_sub(clock_ms() - frame)).to_u32() } else if s.fetch is .Some(_) || s.now == .Writes || s.sent.len() > 0 { 40 } else if s.pane is .Some(_) || s.watched.on { 100 } else if s.looks is .Some(_) { 200 } else if s.c.renews { std.num.clamp(s.look_at.saturating_sub(clock_ms()), 50, HOUR).to_u32() } else { 3600000 }
         let (what, at) = dictation.reach.next(wait)
         s.happens(what, at)
         s.hears_ears()
         s.hears_fetch()
         s.hears_pane()
         s.hears_looks()
+        s.watches()
         let t = clock_ms()
-        if s.until > 0 && t >= s.until { s.until = 0; if s.now == .Asks { s.now = .Rests; s.stuck = "" }; s.bubble.close() }
+        if s.until > 0 && t >= s.until { s.until = 0; if s.now == .Asks { s.now = .Rests; s.stuck = ""; s.taught.clear() }; s.bubble.close() }
         if s.bubble.lives() { s.bubble.step((t - frame).to_f32() / 1000.0) }
         frame = t
     }
@@ -149,7 +155,7 @@ fn Stays.happens(mut s: Stays, what: dictation.reach.Happened, at: u64) needs { 
                 5 => {
                     // The app that was in front before the menu takes a moment to be there again.
                     let _ = dictation.reach.next(350)
-                    if last_said() is .Some(d) { s.place = dictation.reach.front(); s.write(d.text) }
+                    if last_said() is .Some(d) { s.place = dictation.reach.front(); s.said = 0; s.write(d.text) }
                 }
                 7 => s.leaves = true
                 9 => { s.renews = true; s.leaves = true }
@@ -167,8 +173,10 @@ fn Stays.happens(mut s: Stays, what: dictation.reach.Happened, at: u64) needs { 
     match s.hold.heard(what, at) {
         .Start => {
             if s.c.keys.len() == 0 { return }
+            s.watch_ends()
             let have = there()
             s.now = .Hears
+            s.taught.clear()
             s.until = 0
             s.foreign = ""
             s.stuck = ""
@@ -176,13 +184,14 @@ fn Stays.happens(mut s: Stays, what: dictation.reach.Happened, at: u64) needs { 
             s.place = dictation.reach.front()
             s.app = dictation.reach.front_name()
             dictation.reach.aim(true)
-            let _ = s.ears.ask(.Begin { language: s.c.speaks.clone(), model: s.c.model.clone(), microphone: s.c.microphone.clone(), have, shows: s.c.live, hush: s.c.hush })
+            let _ = s.ears.ask(.Begin { language: s.c.speaks.clone(), model: s.c.model.clone(), microphone: s.c.microphone.clone(), have, shows: s.c.live, drop: s.c.drop, hush: s.c.hush, people: s.c.people && who_here(models_folder()) })
             note_down("key down")
             s.loudest = 0.0
             icon(true)
             // The system may have been told since.
             s.bubble.calm = s.c.is_calm()
-            s.bubble.say(Says { text: s.ours.say("Je t'écoute", "Listening") })
+            s.bubble.say(Says { text: if s.bubble.calm { "" } else { s.ours.say("Je t'écoute", "Listening") } })
+            s.bubble.listen()
         }
         .Finish => { if s.now != .Hears { return }; s.now = .Writes; s.since = clock_ms() - s.since; note_down("key up after ${s.since} ms"); let _ = s.ears.ask(.End); icon(false); s.bubble.let_go(); dictation.reach.aim(false) }
         .Drop => { if s.now == .Hears { note_down("dropped: another key"); let _ = s.ears.ask(.Drop); icon(false); s.now = .Rests; s.bubble.close() } else if s.now == .Asks { s.refuse() } }
@@ -196,8 +205,8 @@ fn Stays.tell(mut s: Stays, text: str, ms: u64) needs { dictation.reach.Native, 
 fn Stays.hears_ears(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     loop {
         match move s.ears.told.try_recv() {
-            .Ok(.Words(w)) => if s.now == .Hears && s.c.live && w.len() > 0 { s.bubble.say(Says { text: w.clone() }) }
-            .Ok(.Level(l)) => { s.loudest = std.f32.max(s.loudest, l); if s.now == .Hears { s.bubble.hear(l) } }
+            .Ok(.Words(w, more)) => if s.now == .Hears && s.c.live && w.len() + more.len() > 0 { let line = last_line(w); s.bubble.say(Says { text: "$line$more", sure: .Some(line.len()) }) }
+            .Ok(.Level(l)) => { s.loudest = std.f32.max(s.loudest, l); if s.now == .Hears { s.bubble.hear(seen(l, s.loudest)) } }
             .Ok(.Language(_)) => {}
             .Ok(.Foreign(code)) => if !s.c.never.contains(code) { s.foreign = code.clone() }
             .Ok(.Trouble(why)) => {
@@ -235,11 +244,11 @@ fn Stays.done(mut s: Stays, words: str, language: str) needs { dictation.reach.N
     }
     s.now = .Rests
     if language.len() > 0 && language != s.c.speaks && s.writes(language) { s.c = choices(); s.c.speaks = language.clone(); s.c.save() }
-    let text = s.c.manner_in(s.app).write(words, language, s.c.mends)
+    let text = s.c.manner_in(s.app).write_all(words, language, lessons().with(s.c.mends))
     if text.len() == 0 { s.tell(s.ours.say("Je n'ai rien entendu", "I didn't hear anything"), 1400); return }
+    s.said = std.sys.Clock.wall().ns / 1000000000
     if s.c.kept != 0 {
-        let now = std.sys.Clock.wall().ns / 1000000000
-        remember(Said { at: now, app: s.app.clone(), text: text.clone(), heard: words.clone(), language: language.clone(), spoken_ms: s.since }, s.c.kept, now)
+        remember(Said { at: s.said, app: s.app.clone(), text: text.clone(), heard: words.clone(), language: language.clone(), spoken_ms: s.since }, s.c.kept, s.said)
     }
     s.write(text)
 }
@@ -263,6 +272,7 @@ fn Stays.write(mut s: Stays, text: str) needs { dictation.reach.Native, std.sys.
 fn Stays.wrote(mut s: Stays, wrong: Option<dictation.reach.Refused>) needs { std.sys.Fs, std.sys.Env, dictation.reach.Native, std.sys.Clock } {
     let now = clock_ms()
     let text = s.sent.clone()
+    if wrong is .None { s.watch() }
     s.sent = ""
     note_down(if wrong is .Some(why) { "not written: $why" } else { "written" })
     if wrong is .None { s.last = (s.place, now); return }
@@ -277,6 +287,15 @@ fn Stays.wrote(mut s: Stays, wrong: Option<dictation.reach.Refused>) needs { std
 
 fn Stays.accept(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
     if s.now != .Asks { return }
+    if s.taught.len() > 0 {
+        let l = lessons()
+        for m in s.taught { l.forget(m.heard, m.written) }
+        l.save()
+        s.taught.clear()
+        s.now = .Rests
+        s.tell(s.ours.say("Oublié", "Forgotten"), 1200)
+        return
+    }
     if s.foreign.len() == 0 {
         dictation.reach.copy(s.stuck)
         s.now = .Rests
@@ -297,7 +316,7 @@ fn Stays.refuse(mut s: Stays) needs { dictation.reach.Native, std.sys.Env, std.s
     if s.now != .Asks { return }
     s.now = .Rests
     s.until = 0
-    if s.foreign.len() == 0 { s.stuck = ""; s.bubble.close(); return }
+    if s.foreign.len() == 0 { s.stuck = ""; s.taught.clear(); s.bubble.close(); return }
     s.c = choices()
     if !s.c.never.contains(s.foreign) { s.c.never.push(s.foreign.clone()) }
     s.c.save()
@@ -400,8 +419,15 @@ fn icon(hears: bool) needs { dictation.reach.Native } {
     let side = DROPS[i].0
     let c: [u8; 3] = if hears { [255, 74, 64] } else if std.os.target() == .MacOs { [0, 0, 0] } else { [214, 24, 28] }
     let px: Vec<u8> = []
-    for a in pixels_of(DROPS[i].1) { for k in c { px.push(k) }; px.push(a) }
+    for a in unzipped(DROPS[i].1) { for k in c { px.push(k) }; px.push(a) }
     if px.len() == side * side * 4 { dictation.reach.show_icon(px, side) }
 }
 /// The bytes of a picture of `logo_data.blood`.
-pub fn pixels_of(text: str) -> Vec<u8> { std.compress.gzip.decompress(std.enc.base64_decode_vec(text, .Standard) catch { _ => return [] }, 4 << 20) catch { _ => [] } }
+pub fn unzipped(text: str) -> Vec<u8> { std.compress.gzip.decompress(std.enc.base64_decode_vec(text, .Standard) catch { _ => return [] }, 4 << 20) catch { _ => [] } }
+
+/// How loud the bubble shows a voice whose loudest was `most`: who whispers sees that they are heard too. A quiet room stays still.
+fn seen(level: f32, most: f32) -> f32 { level * std.f32.clamp(0.25 / std.f32.max(most, 0.001), 1.0, 8.0) }
+test "a whisper moves the bubble, a room does not" {
+    assert seen(0.5, 0.5) == 0.5
+    assert seen(0.03, 0.03) > 0.2 && seen(0.004, 0.004) < 0.04
+}

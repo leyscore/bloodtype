@@ -1,0 +1,376 @@
+/// What the person puts right after a dictation is learned: a name that was heard wrong is written well the next time. What
+/// changed is looked at in three places: the dictations of the window, the place where the words were just written, and
+/// what a coding agent is sent, when the person asked for it. Of all that is read there, only the pairs of words that are
+/// learned are kept, in `learned.json`; they are seen and taken away in the window.
+namespace dictation.app
+
+/// `heard` is written `written`. `said`: when the dictation that taught it last was spoken; `times`: how many did.
+@derive(std.Json, Eq)
+pub struct Lesson { pub heard: str = "", pub written: str = "", pub times: u64 = 1, pub said: i64 = 0 }
+
+@derive(std.Json, Eq)
+pub struct Lessons {
+    /// Those that are used.
+    pub sure: Vec<Lesson> = []
+    /// Seen once, on words that may well be right elsewhere: they wait for a second time.
+    pub doubt: Vec<Lesson> = []
+    /// Those that were taken away: they are not learned again.
+    pub never: Vec<Mend> = []
+}
+
+const LEARNED: str = "learned.json"
+/// The oldest lesson leaves beyond this.
+const MOST_LESSONS: u64 = 500
+/// Texts longer than this, in words, are not compared.
+const MOST_WORDS: u64 = 2000
+/// From where on two words sound the same: "Kofka" and "Kolka" do, a name that is only half written does not.
+const SAME: f32 = 0.62
+
+pub fn lessons() -> Lessons needs { std.sys.Env, std.sys.Fs } { std.json.decode<Lessons>(kept(LEARNED)) catch { _ => Lessons {} } }
+pub fn Lessons.save(l: Lessons) needs { std.sys.Env, std.sys.Fs } { keep(LEARNED, std.json.encode(l)) }
+
+/// What is put right: the person's own words first, then what was learned.
+pub fn Lessons.with(l: Lessons, own: [Mend]) -> Vec<Mend> {
+    let all = own.to_vec()
+    for x in l.sure { all.push(Mend { heard: x.heard.clone(), written: x.written.clone() }) }
+    all
+}
+/// Taken away by the person: it does not come back.
+pub fn Lessons.forget(mut l: Lessons, heard: str, written: str) {
+    l.sure = but(l.sure, heard, written)
+    l.doubt = but(l.doubt, heard, written)
+    if !l.refuses(heard, written) { l.never.push(Mend { heard: heard.clone(), written: written.clone() }) }
+}
+fn but(all: [Lesson], heard: str, written: str) -> Vec<Lesson> {
+    let left: Vec<Lesson> = []
+    for x in all { if !(alike(x.heard, heard) && x.written == written) { left.push(x.clone()) } }
+    left
+}
+fn Lessons.refuses(l: Lessons, heard: str, written: str) -> bool { l.never.any({ n => alike(n.heard, heard) && n.written == written }) }
+fn alike(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+/// One thing that was put right, in the dictation of `said`. `sure`: once is enough. True: it is used from now on.
+fn Lessons.take(mut l: Lessons, c: Fix, sure: bool, said: i64) -> bool {
+    // What was learned is undone: it was wrong here.
+    for x in l.sure.clone() { if alike(x.heard, c.written) && alike(x.written, c.heard) { l.forget(x.heard, x.written); return false } }
+    if l.refuses(c.heard, c.written) { return false }
+    for i in 0..l.sure.len() {
+        if alike(l.sure[i].heard, c.heard) {
+            if l.sure[i].written == c.written { return false }
+            l.sure[i].written = c.written.clone(); l.sure[i].said = said
+            return true
+        }
+    }
+    let times: u64 = 1
+    for x in l.doubt { if alike(x.heard, c.heard) && x.written == c.written { if x.said == said { return false }; times = x.times + 1 } }
+    l.doubt = but(l.doubt, c.heard, c.written)
+    let new = Lesson { heard: c.heard.clone(), written: c.written.clone(), times, said }
+    if !sure && times < 2 { l.doubt.push(new); if l.doubt.len() > MOST_LESSONS { l.doubt = l.doubt[1..].to_vec() }; return false }
+    l.sure.push(new)
+    if l.sure.len() > MOST_LESSONS { l.sure = l.sure[1..].to_vec() }
+    true
+}
+
+/// Learns from a text that was written, and what the person made of it. `said`: when it was spoken. What is new comes back.
+pub fn learn(from: str, to: str, said: i64) -> Vec<Mend> needs { std.sys.Env, std.sys.Fs } {
+    let all = fixes(from, to)
+    let new: Vec<Mend> = []
+    if all.len() == 0 { return new }
+    let own = choices().mends
+    let l = lessons()
+    let was = l.clone()
+    for c in all {
+        if own.any({ m => alike(m.heard.trim(), c.heard) }) { continue }
+        // How often the same words were said and left as they are.
+        let left: u64 = 0
+        for d in found(std.text.lower(c.heard)) { if d.at != said && holds_small(d.text, std.text.lower(c.heard)) { left += 1 } }
+        if left >= 10 { continue }
+        if l.take(c, c.named && left < 3 && (!c.opens || c.odd || left == 0), said) { new.push(Mend { heard: c.heard.clone(), written: c.written.clone() }) }
+    }
+    if l != was { l.save() }
+    new
+}
+/// The person says it in so many words, in the window: it is used at once.
+fn teach(heard: str, written: str, said: i64) needs { std.sys.Env, std.sys.Fs } {
+    let l = lessons()
+    let left: Vec<Mend> = []
+    for n in l.never { if !(alike(n.heard, heard) && n.written == written) { left.push(n.clone()) } }
+    l.never = left
+    let _ = l.take(Fix { heard: heard.clone(), written: written.clone(), named: true, odd: false, opens: false }, true, said)
+    l.save()
+}
+/// Whether these words are there, whole, in small letters: as a common word is, and a name is not.
+fn holds_small(text: str, small: str) -> bool {
+    let at: u64 = 0
+    loop {
+        let i = text.find_from(small, at) catch { _ => return false }
+        let end = i + small.len()
+        if (i == 0 || !part_of_word(text, before(text, i))) && (end == text.len() || !part_of_word(text, end)) { return true }
+        at = end
+    }
+}
+
+/// Something that was put right. `named`: it became a name, or something nobody else writes so. `odd`: what was heard is no
+/// ordinary word. `opens`: it begins a sentence, where a capital says nothing.
+@derive(Eq, Show)
+struct Fix { heard: str, written: str, named: bool, odd: bool, opens: bool }
+
+/// A word in its text: from where to where, and whether only a space is before it.
+@derive(Copy)
+struct Bound { a: u64, z: u64, near: bool, opens: bool }
+
+/// The words of a text. An apostrophe parts them, a dash or a dot inside does not: "l'app", "blood-stt", "kolka.design".
+fn bounds(s: str) -> Vec<Bound> {
+    let all: Vec<Bound> = []
+    let i: u64 = 0
+    let (last, opens, spaced) = (0u64, true, true)
+    while i < s.len() {
+        let n = std.text.decode_char(s, i).len
+        if !part_of_word(s, i) {
+            let c = s[i..i + n]
+            if c == "." || c == "!" || c == "?" || c == "…" || c == ":" || c == "\n" { opens = true }
+            if c != " " { spaced = false }
+            i += n
+            continue
+        }
+        let a = i
+        while i < s.len() {
+            if part_of_word(s, i) { i += std.text.decode_char(s, i).len; continue }
+            let c = s.byte(i)
+            if (c == '-' || c == '.') && i + 1 < s.len() && part_of_word(s, i + 1) { i += 1; continue }
+            break
+        }
+        all.push(Bound { a, z: i, near: spaced && a > last, opens })
+        last = i
+        opens = false
+        spaced = true
+    }
+    all
+}
+
+/// The names that were put right between what was written and what is there now. More may stand around it now: what was
+/// written is looked for in it. None when it is another text.
+fn fixes(from: str, to: str) -> Vec<Fix> {
+    let out: Vec<Fix> = []
+    let (a, b) = (even(from), even(to))
+    if a == b { return out }
+    let (x, y) = (bounds(a), bounds(b))
+    let (n, m) = (x.len(), y.len())
+    if n == 0 || m == 0 || n > MOST_WORDS || m > MOST_WORDS { return out }
+    // The least that has to change, whatever comes before and after.
+    let wide = m + 1
+    let cost = Vec.filled<u32>((n + 1) * wide, 0)
+    for i in 1..n + 1 {
+        cost[i * wide] = (i * 3).to_u32()
+        for j in 1..m + 1 {
+            let swap = cost[(i - 1) * wide + j - 1] + unlike(a[x[i - 1].a..x[i - 1].z], b[y[j - 1].a..y[j - 1].z])
+            cost[i * wide + j] = std.num.min(swap, std.num.min(cost[(i - 1) * wide + j] + 3, cost[i * wide + j - 1] + 2))
+        }
+    }
+    let end: u64 = 0
+    for j in 0..m + 1 { if cost[n * wide + j] < cost[n * wide + end] { end = j } }
+    // Backwards: the words that stayed part those that changed.
+    let (i, j, same) = (n, end, 0u64)
+    let runs: Vec<(u64, u64, u64, u64)> = []
+    // What is there now may have another number of words, up to the end of what changed.
+    let (ri, rj) = (n, std.num.min(m, end + 3))
+    while i > 0 {
+        let here = cost[i * wide + j]
+        let by = if j > 0 { unlike(a[x[i - 1].a..x[i - 1].z], b[y[j - 1].a..y[j - 1].z]) } else { 9 }
+        if j > 0 && by == 0 && here == cost[(i - 1) * wide + j - 1] {
+            if ri > i || rj > j { runs.push((i, ri, j, rj)) }
+            i -= 1; j -= 1; same += 1
+            ri = i; rj = j
+        } else if j > 0 && here == cost[(i - 1) * wide + j - 1] + by { i -= 1; j -= 1 } else if here == cost[(i - 1) * wide + j] + 3 { i -= 1 } else { j -= 1 }
+    }
+    if ri > 0 || rj > j { runs.push((0, ri, j.saturating_sub(3), rj)) }
+    // A sentence written anew teaches nothing.
+    if same * 2 < n && n > 3 { return out }
+    runs.reverse()
+    for r in runs { pairs(a, b, x, y, r.0, r.1, r.2, r.3, mut out) }
+    // Of a few words, all that changed must sound the same.
+    if same * 2 < n && out.len() == 0 { return [] }
+    out
+}
+/// Editors change some marks by themselves.
+fn even(s: str) -> str { s.replace("\u{a0}", " ").replace("\u{202f}", " ").replace("’", "'").trim().clone() }
+fn unlike(a: str, b: str) -> u32 { if a == b { 0 } else if sounds(a, b) >= SAME { 1 } else { 4 } }
+
+/// In words that changed, those that sound the most like others, up to three on each side; then what is left around them.
+fn pairs(a: str, b: str, x: [Bound], y: [Bound], i0: u64, i1: u64, j0: u64, j1: u64, mut out: Vec<Fix>) {
+    if i0 >= i1 || j0 >= j1 || (i1 - i0) * (j1 - j0) > 400 { return }
+    let (best, at) = (0.0f32, (0u64, 0u64, 0u64, 0u64))
+    for i in i0..i1 { for p in i + 1..std.num.min(i + 3, i1) + 1 {
+        if p > i + 1 && !x[p - 1].near { break }
+        for j in j0..j1 { for q in j + 1..std.num.min(j + 3, j1) + 1 {
+            if q > j + 1 && !y[q - 1].near { break }
+            let v = sounds(a[x[i].a..x[p - 1].z], b[y[j].a..y[q - 1].z])
+            // Between two that are as good, the shortest.
+            if v > best + 0.001 { best = v; at = (i, p, j, q) }
+        } }
+    } }
+    if best < SAME { return }
+    let (i, p, j, q) = at
+    pairs(a, b, x, y, i0, i, j0, j, mut out)
+    let (heard, written) = (a[x[i].a..x[p - 1].z].clone(), b[y[j].a..y[q - 1].z].clone())
+    if fix(heard, written, y[j].opens) is .Some(f) { out.push(f) }
+    pairs(a, b, x, y, p, i1, q, j1, mut out)
+}
+
+/// Whether this is a word heard wrong, and not grammar, a number or a change of mind.
+fn fix(heard: str, written: str, opens: bool) -> Option<Fix> {
+    if heard == written || heard.char_count() < 3 || written.char_count() < 2 || heard.len() > 60 || written.len() > 60 { return .None }
+    if all_figures(heard) || all_figures(written) { return .None }
+    let (h, w) = (std.text.lower(heard), std.text.lower(written))
+    // Not finished, or cut on purpose.
+    if h.starts_with(w) && h != w { return .None }
+    let odd = shaped(heard)
+    let named = shaped(written) || odd || capital(written) && (!opens || capital(heard))
+    // The same letters: a capital that was taken away, or an accent of an ordinary word.
+    if h == w && !(capital(written) && !capital(heard) && !opens || shaped(written)) { return .None }
+    if h != w && plain(h) == plain(w) && !capital(written) { return .None }
+    if !named && regular(plain(h), plain(w)) { return .None }
+    .Some(Fix { heard: heard.clone(), written: written.clone(), named: named && h != w || shaped(written), odd, opens })
+}
+fn all_figures(s: str) -> bool { for b in std.bytes.of_str(s) { if (b < '0' || b > '9') && b != '.' && b != '-' && b != ' ' { return false } }; true }
+fn is_capital(s: str) -> bool { std.text.lower(s) != s }
+fn capital(s: str) -> bool { is_capital(s[..std.text.decode_char(s, 0).len]) }
+/// A capital inside, or a figure among the letters: "iPhone", "GPT-6", "BlueDSTT".
+fn shaped(s: str) -> bool {
+    let (i, first) = (0u64, true)
+    while i < s.len() {
+        let n = std.text.decode_char(s, i).len
+        let c = s[i..i + n]
+        if c == " " || c == "-" { first = true } else { if !first && is_capital(c) || digits(c) { return true }; first = false }
+        i += n
+    }
+    false
+}
+/// The same word with another ending: "manger" and "mangez", "ces" and "ses" are no names.
+fn regular(a: str, b: str) -> bool {
+    let k = same(a, b)
+    let (la, lb) = (a.len(), b.len())
+    la < 5 || lb < 4 || k * 10 >= std.num.max(la, lb) * 6
+}
+
+/// How much two groups of words sound the same, from 0 to 1.
+fn sounds(a: str, b: str) -> f32 {
+    let (x, y) = (sound_letters(a), sound_letters(b))
+    let (n, m) = (x.len(), y.len())
+    if n == 0 || m == 0 || n > 60 || m > 60 { return 0.0 }
+    let row = Vec.filled<u64>(m + 1, 0)
+    for j in 0..m + 1 { row[j] = j }
+    for i in 1..n + 1 {
+        let corner = row[0]
+        row[0] = i
+        for j in 1..m + 1 {
+            let up = row[j]
+            row[j] = std.num.min(corner + (if x[i - 1] == y[j - 1] { 0 } else { 1 }), std.num.min(up, row[j - 1]) + 1)
+            corner = up
+        }
+    }
+    1.0 - row[m].to_f32() / std.num.max(n, m).to_f32()
+}
+/// Letters without their accents, those that are often heard for one another made one, and no letter twice in a row.
+fn sound_letters(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let t = plain(s).replace("œ", "oe").replace("æ", "ae").replace("ph", "f").replace("eau", "o").replace("au", "o").replace("ou", "u").replace("oo", "u").replace("qu", "k")
+    let i: u64 = 0
+    while i < t.len() {
+        let d = std.text.decode_char(t, i)
+        i += d.len
+        let c: u32 = d.c
+        if c == ' ' || c == '-' || c == '.' || c == '_' { continue }
+        if c == 'c' || c == 'q' { c = 'k' }
+        if c == 'y' { c = 'i' }
+        if c == 'z' { c = 's' }
+        if c == 'w' { c = 'v' }
+        if out.len() > 0 && out[out.len() - 1] == c { continue }
+        out.push(c)
+    }
+    out
+}
+/// What was just written, when it was said, and what the person makes of it. Until when it is looked at, and when it last was.
+struct Watched { on: bool = false, text: str = "", said: i64 = 0, seen: str = "", until: u64 = 0, read_at: u64 = 0 }
+/// How long what was written is looked at; how long the person stops typing before it is read, and before a change counts as
+/// done. In milliseconds.
+const WATCHED_MS: u64 = 120000
+const PAUSE_MS: u64 = 350
+const DONE_MS: u64 = 5000
+
+/// Follows what was just written, if the person asked for it.
+fn Stays.watch(mut s: Stays) needs { dictation.reach.Native, std.sys.Clock } {
+    if s.said == 0 || !s.c.learns || !s.c.manner_in(s.app).mend || !dictation.reach.can_follow() { return }
+    let now = clock_ms()
+    s.watched = Watched { on: true, text: s.sent.clone(), said: s.said, until: now + WATCHED_MS, read_at: now }
+    dictation.reach.follow(s.sent)
+}
+fn Stays.watches(mut s: Stays) needs { dictation.reach.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !s.watched.on { return }
+    // Half a word, an empty field or another text say nothing.
+    if dictation.reach.reading() is .Some(x) { if even(x) == even(s.watched.text) || fixes(s.watched.text, x).len() > 0 { s.watched.seen = x } }
+    let now = clock_ms()
+    let rests = dictation.reach.typed().to_u64()
+    if rests >= PAUSE_MS && now >= rests && now - rests > s.watched.read_at { s.watched.read_at = now; dictation.reach.reread(); return }
+    if now >= s.watched.until || dictation.reach.front() != s.place { s.watch_ends(); return }
+    if rests >= DONE_MS && s.watched.seen.len() > 0 && s.watched.seen != s.watched.text { s.learns() }
+}
+fn Stays.watch_ends(mut s: Stays) needs { dictation.reach.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !s.watched.on { return }
+    s.learns()
+    s.watched = Watched {}
+    dictation.reach.unfollow()
+}
+/// What the person put right so far. It says so, with a button to take it back.
+fn Stays.learns(mut s: Stays) needs { dictation.reach.Native, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if s.watched.seen.len() == 0 { return }
+    let to = std.mem.take(mut s.watched.seen)
+    let new = learn(s.watched.text, to, s.watched.said)
+    s.watched.text = to
+    if new.len() == 0 { return }
+    note_down("learned, ${new.len()}")
+    if s.now != .Rests { return }
+    let names = ""
+    for m in new { if names.len() > 0 { names.push(", ") }; names.push(m.written) }
+    s.taught = new
+    s.now = .Asks
+    s.until = clock_ms() + 6000
+    s.bubble.say(Says { text: s.ours.say("Retenu : $names", "Learned: $names"), button: s.ours.say("Oublier", "Forget"), cross: true })
+}
+
+fn told_of(from: str, to: str) -> str { let out = ""; for f in fixes(from, to) { out.push("${f.heard}>${f.written};") }; out }
+fn teaches_nothing(from: str, to: str) -> bool { fixes(from, to).len() == 0 }
+test "names that were heard wrong are learned, wherever they are" {
+    assert told_of("J'ai ouvert Colca ce matin.", "J'ai ouvert Kolka ce matin.") == "Colca>Kolka;"
+    assert told_of("On peut le faire pour Kofka en fait.", "On peut le faire pour Kolka en fait.") == "Kofka>Kolka;"
+    assert told_of("Je dicte avec Blue Type.", "Je dicte avec Bloodtype.") == "Blue Type>Bloodtype;"
+    assert told_of("Je dicte avec Blue Type", "Avant. Je dicte avec Bloodtype demain matin") == "Blue Type>Bloodtype;"
+    assert told_of("Le moteur s'appelle BlueDSTT.", "Le moteur s'appelle blood-stt.") == "BlueDSTT>blood-stt;"
+    assert told_of("Demande à Randy et à Colca", "Demande à Handy et à Kolka") == "Randy>Handy;Colca>Kolka;"
+    assert told_of("Colca", "Kolka") == "Colca>Kolka;"
+    assert told_of("Merci d'ouvrir l'Colca.", "Merci d’ouvrir l’Kolka.") == "Colca>Kolka;"
+}
+test "grammar, numbers, half words and other texts teach nothing" {
+    assert teaches_nothing("Il a parle hier soir", "Il a parlé hier soir")
+    assert teaches_nothing("Tu peux manger ici ce soir", "Tu peux mangez ici ce soir")
+    assert teaches_nothing("Je prends ces affaires demain", "Je prends ses affaires demain")
+    assert teaches_nothing("Rendez-vous à 15 heures demain", "Rendez-vous à 16 heures demain")
+    assert teaches_nothing("On se voit chez Kolka demain", "On se voit chez Kol demain")
+    assert teaches_nothing("On se voit lundi matin au bureau", "Finalement je ne viens pas, désolé")
+    assert teaches_nothing("On se voit lundi matin", "On se voit lundi matin au bureau")
+    assert teaches_nothing("On se voit lundi matin", "")
+    assert teaches_nothing("Je pars demain", "Je pars mardi")
+}
+test "a name is learned at once, an ordinary word the second time, and what is undone does not come back" {
+    let l = Lessons {}
+    let f = fixes("Je teste Colca ce soir", "Je teste Kolka ce soir")[0].clone()
+    assert f.named && l.take(f, true, 1) && l.with([])[0].written == "Kolka"
+    assert mended("colca et Colca.", l.with([])) == "Kolka et Kolka."
+    let g = fixes("il faut lancer cube control ici", "il faut lancer kubectl ici")
+    assert g.len() == 1 && !g[0].named
+    assert !l.take(g[0], false, 2) && !l.take(g[0], false, 2) && l.sure.len() == 1
+    assert l.take(g[0], false, 3) && l.sure.len() == 2 && l.doubt.len() == 0
+    let back = fixes("Je teste Kolka ce soir", "Je teste Colca ce soir")[0].clone()
+    assert !l.take(back, true, 4) && l.sure.len() == 1 && l.never.len() == 1
+    assert !l.take(f, true, 5) && l.sure.len() == 1
+}

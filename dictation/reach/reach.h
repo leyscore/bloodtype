@@ -36,6 +36,19 @@ uint64_t dictation_reach_front_name(uint8_t *to, uint64_t cap);
 int32_t dictation_reach_write(const uint8_t *text, uint64_t len, uint64_t front);
 // Whether the person typed something since the last time this was asked; the keys to hold do not count.
 uint32_t dictation_reach_touched(void);
+// How long ago the person typed, in ms; the keys to hold do not count. UINT32_MAX: not yet.
+uint32_t dictation_reach_typed(void);
+// Looks at what was just written, to see what the person makes of it: only that place of that field, never a password. It is
+// found by itself: when the letters before the cursor are not `text`, nothing is looked at, then or later.
+void dictation_reach_follow(const uint8_t *text, uint64_t len);
+// Reads that place once more, without waiting for it: as many letters as were written, and those that were added since, 64 at
+// most.
+void dictation_reach_reread(void);
+// What was read since the last time this was asked: its length and 1, or 0 when there is nothing new.
+uint64_t dictation_reach_reading(uint8_t *to, uint64_t cap);
+void dictation_reach_unfollow(void);
+// Whether this system lets it look there.
+uint32_t dictation_reach_follows(void);
 // What was freed goes back to the system: called when the models left.
 void dictation_reach_give_back(void);
 // Pixels of the screen in front for a point, in thousandths.

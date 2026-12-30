@@ -21,10 +21,11 @@ static struct {
     int16_t *ring;
     uint64_t from, to;
     bool closing;
+    SRWLOCK one;
     HWAVEOUT out;
     WAVEHDR played;
     int16_t *copy;
-} M = { .lock = SRWLOCK_INIT, .came = CONDITION_VARIABLE_INIT };
+} M = { .lock = SRWLOCK_INIT, .came = CONDITION_VARIABLE_INIT, .one = SRWLOCK_INIT };
 
 static DWORD WINAPI pump(void *arg) {
     HANDLE told = arg;
@@ -48,6 +49,19 @@ static DWORD WINAPI pump(void *arg) {
 static HANDLE told, pumping;
 
 static uint64_t narrow(const wchar_t *u, uint8_t *to, uint64_t cap) { int n = WideCharToMultiByte(CP_UTF8, 0, u, (int)wcslen(u), (char *)to, (int)cap, NULL, NULL); return n > 0 ? (uint64_t)n : 0; }
+
+// The loudspeakers, open since the first sound, unless one is still heard.
+static void rest(void) {
+    AcquireSRWLockExclusive(&M.one);
+    if (M.out && M.copy && (M.played.dwFlags & WHDR_DONE)) {
+        waveOutUnprepareHeader(M.out, &M.played, sizeof M.played);
+        waveOutClose(M.out);
+        HeapFree(GetProcessHeap(), 0, M.copy);
+        M.out = NULL;
+        M.copy = NULL;
+    }
+    ReleaseSRWLockExclusive(&M.one);
+}
 
 int32_t dictation_sound_open(const uint8_t *name, uint64_t len) {
     if (M.in) return 0;
@@ -104,6 +118,7 @@ void dictation_sound_close(void) {
     HeapFree(GetProcessHeap(), 0, M.ring);
     M.ring = NULL;
     ReleaseSRWLockExclusive(&M.lock);
+    rest();
 }
 
 uint64_t dictation_sound_names(uint8_t *to, uint64_t cap) {
@@ -117,8 +132,7 @@ uint64_t dictation_sound_names(uint8_t *to, uint64_t cap) {
     return n;
 }
 
-void dictation_sound_play(const int16_t *from, uint64_t n) {
-    if (n == 0 || n > 441000) return;
+static void play(const int16_t *from, uint64_t n) {
     if (!M.out) {
         WAVEFORMATEX f = { .wFormatTag = WAVE_FORMAT_PCM, .nChannels = 1, .nSamplesPerSec = 44100, .nAvgBytesPerSec = 88200, .nBlockAlign = 2, .wBitsPerSample = 16 };
         if (waveOutOpen(&M.out, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL) != 0) { M.out = NULL; return; }
@@ -131,6 +145,12 @@ void dictation_sound_play(const int16_t *from, uint64_t n) {
     M.played = (WAVEHDR){ .lpData = (LPSTR)M.copy, .dwBufferLength = (DWORD)(n * 2) };
     waveOutPrepareHeader(M.out, &M.played, sizeof M.played);
     waveOutWrite(M.out, &M.played, sizeof M.played);
+}
+void dictation_sound_play(const int16_t *from, uint64_t n) {
+    if (n == 0 || n > 441000) return;
+    AcquireSRWLockExclusive(&M.one);
+    play(from, n);
+    ReleaseSRWLockExclusive(&M.one);
 }
 
 static struct { HANDLE t; float was, low; } H;

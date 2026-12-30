@@ -14,6 +14,10 @@ pub enum Shape {
 @derive(Copy)
 pub struct Ball { pub x: f32, pub y: f32, pub r: f32 }
 
+/// How near the bubble and the surface below reach for each other.
+const NECK: f32 = 46.0
+/// Further than this from both, there is neither liquid nor shadow: 20 points, and what a neck can take away.
+const CLEAR: f32 = 31.6
 /// Far above everything: no ceiling, no cut.
 const NOWHERE: f32 = -9999.0
 
@@ -22,6 +26,8 @@ pub struct Liquid {
     pub shape: Shape = .Pool
     pub w: f32, pub h: f32, pub k: f32
     pub time: f32 = 0.0
+    /// Not a liquid at all: a dark pill, or bars of one red. For those who want no effects.
+    pub plain: bool = false
     /// The middle of the box, half of its sides, its corners.
     pub x: f32 = 0.0, pub y: f32 = 0.0, pub hw: f32 = 0.0, pub hh: f32 = 0.0, pub r: f32 = 28.0
     /// How much of the pool came, how much of everything it fills, how loud the voice is.
@@ -43,21 +49,33 @@ const BAR: f32 = 4.2
 /// Its colours: where it is thin, where it is deep.
 const THIN: [f32; 3] = [0.80, 0.030, 0.028]
 const DEEP: [f32; 3] = [0.24, 0.0, 0.010]
+/// Without effects: the pill, the line around it, the bars.
+const PILL: [f32; 3] = [0.105, 0.098, 0.102]
+const RIM: [f32; 3] = [0.235, 0.225, 0.230]
+const FLAT: [f32; 3] = [0.80, 0.075, 0.085]
 
 fn hash(x: i32, y: i32) -> f32 {
     let h = (x.wrapping_mul(374761393)).wrapping_add(y.wrapping_mul(668265263))
     let g = (h ^ (h >> 13)).wrapping_mul(1274126177)
     ((g ^ (g >> 16)) & 0xffffff).to_f32() / 16777216.0
 }
-fn noise(x: f32, y: f32) -> f32 {
-    let (ix, iy) = (std.f32.floor(x), std.f32.floor(y))
-    let (fx, fy) = (x - ix, y - iy)
+fn noise(x: f32, y: f32) -> f32 { let g = Grain.row(y); g.at(x) }
+/// Noise along a row: the four values around a point serve all those of the same cell.
+struct Grain { j: i32, uy: f32, i: i32 = 0, none: bool = true, a: f32 = 0.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 0.0 }
+fn Grain.row(y: f32) -> Grain {
+    let iy = std.f32.floor(y)
+    let fy = y - iy
+    Grain { j: iy.to_i32(), uy: fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0) }
+}
+@inline
+fn Grain.at(mut g: Grain, x: f32) -> f32 {
+    let ix = std.f32.floor(x)
+    let fx = x - ix
     let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
-    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
-    let (i, j) = (ix.to_i32(), iy.to_i32())
-    let (a, b, c, d) = (hash(i, j), hash(i + 1, j), hash(i, j + 1), hash(i + 1, j + 1))
-    let (p, q) = (a + (b - a) * ux, c + (d - c) * ux)
-    p + (q - p) * uy
+    let i = ix.to_i32()
+    if g.none || i != g.i { g.none = false; g.i = i; g.a = hash(i, g.j); g.b = hash(i + 1, g.j); g.c = hash(i, g.j + 1); g.d = hash(i + 1, g.j + 1) }
+    let (p, q) = (g.a + (g.b - g.a) * ux, g.c + (g.d - g.c) * ux)
+    p + (q - p) * g.uy
 }
 fn lo(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
 fn hi(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
@@ -76,11 +94,21 @@ fn boxed(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
 fn long(x: f32, y: f32, w: f32, h: f32) -> f32 {
     let (ax, ay) = (hi(std.f32.abs(x) - w + h, 0.0), std.f32.abs(y))
     if ax <= 0.0 { return ay - h }
-    let p = 2.0 + std.f32.clamp((w - h) / 40.0, 0.0, 1.0)
     let m = hi(ax, ay)
     // Far from it, only that it is far matters.
     if m > h + 50.0 { return m - h }
-    m * std.f32.pow(std.f32.pow(ax / m, p) + std.f32.pow(ay / m, p), 1.0 / p) - h
+    let u = lo(ax, ay) / m
+    m * bent(u, 2.0 + std.f32.clamp((w - h) / 40.0, 0.0, 1.0)) - h
+}
+/// The root of 1 and `u` to the power `p`, for `u` from 0 to 1 and `p` from 2 to 3. Nearly always at one of these two ends, where a
+/// few products do.
+fn bent(u: f32, p: f32) -> f32 {
+    if p <= 2.0 { return root(1.0 + u * u) }
+    if p < 3.0 { return std.f32.pow(1.0 + std.f32.pow(u, p), 1.0 / p) }
+    let s = 1.0 + u * u * u
+    let r = 1.0 + (s - 1.0) * 0.26
+    for _ in 0..3 { r -= (r * r * r - s) / (3.0 * r * r) }
+    r
 }
 
 /// What does not change from one point to the next.
@@ -101,11 +129,18 @@ fn Liquid.still(l: Liquid) -> Still {
     s
 }
 
-fn Liquid.field(l: Liquid, s: Still, x: f32, y: f32) -> f32 {
+/// `g`: the noise that moves the edge of the bubble, along this row.
+fn Liquid.field(l: Liquid, s: Still, mut g: Grain, x: f32, y: f32) -> f32 {
+    if l.plain && l.shape == .Bubble { return boxed(x - l.x, y - l.y, l.hw, l.hh, l.r) }
     let d: f32 = 10000.0
     if l.shape == .Bubble {
-        if l.hh > 0.0 { d = long(x - l.x, y - l.y, l.hw, l.hh) - (noise(x / 42.0, y / 42.0 + l.time * 1.3) - 0.5) * l.kick * 9.0 }
-        d = join(d, l.base + 7.0 - y, 46.0)
+        let low = l.base + 7.0 - y
+        if l.hh > 0.0 {
+            // It is at least so far. Most points are away from it, and the picture there is the same whatever the rest says.
+            let least = hi(std.f32.abs(x - l.x) - l.hw, std.f32.abs(y - l.y) - l.hh) - std.f32.abs(l.kick) * 4.5
+            if least >= low + NECK { d = least } else if least >= CLEAR && low >= CLEAR && l.balls.len() == 0 { return CLEAR } else { d = long(x - l.x, y - l.y, l.hw, l.hh) - (g.at(x / 42.0) - 0.5) * l.kick * 9.0 }
+        }
+        d = join(d, low, NECK)
     } else {
         if l.grow + l.flood > 0.002 {
             let (qx, qy, u) = (x - l.x, y - l.y, l.hh / 85.0)
@@ -124,7 +159,8 @@ fn Liquid.field(l: Liquid, s: Still, x: f32, y: f32) -> f32 {
             let high = l.bars[j.to_u64()]
             if high < 0.0 { continue }
             let (ax, ay) = (x - l.gx - (j.to_f32() - (n - 1).to_f32() / 2.0) * l.gap, hi(std.f32.abs(y - l.gy) - high, 0.0))
-            d = join(d, root(ax * ax + ay * ay) - BAR, 10.4)
+            let one = root(ax * ax + ay * ay) - BAR
+            d = if l.plain { lo(d, one) } else { join(d, one, 10.4) }
         }
     }
     for b in l.balls { if b.r > 0.0 { let (ax, ay) = (x - b.x, y - b.y); d = join(d, root(ax * ax + ay * ay) - b.r, lo(26.0, b.r * 1.7)) } }
@@ -135,6 +171,16 @@ fn Liquid.field(l: Liquid, s: Still, x: f32, y: f32) -> f32 {
     d
 }
 
+/// Between which two of the `n` points of row `y` the bubble has something to say, and what the field is at all the others.
+fn Liquid.near(l: Liquid, y: f32, n: u64) -> (u64, u64, f32) {
+    if l.shape != .Bubble || l.plain || l.hh <= 0.0 || l.balls.len() + l.bars.len() > 0 || l.cut > 0.0 - 400.0 { return (0, n, 0.0) }
+    let low = l.base + 7.0 - y
+    let far = l.hw + std.f32.abs(l.kick) * 4.5 + (if low >= CLEAR { CLEAR } else { low + NECK })
+    let from = std.num.min(std.f32.clamp((l.x - far) * l.k, 0.0, 100000.0).to_u64(), n)
+    let to = std.num.min(std.f32.clamp((l.x + far) * l.k + 2.0, 0.0, 100000.0).to_u64(), n)
+    (from, std.num.max(from, to), if low >= CLEAR { CLEAR } else { low })
+}
+
 fn wave(px: f32, py: f32, t: f32) -> f32 {
     let x = px + 26.0 * std.f32.sin(py / 130.0 + t * 0.45)
     let y = py + 26.0 * std.f32.cos(px / 150.0 - t * 0.38)
@@ -142,8 +188,40 @@ fn wave(px: f32, py: f32, t: f32) -> f32 {
 }
 /// A soft lamp with round ends, seen where it is reflected: with corners, each drop would carry a small square.
 fn lamp(x: f32, y: f32, cx: f32, cy: f32, w: f32, h: f32, s: f32) -> f32 {
+    if std.f32.abs(x - cx) - w >= s || std.f32.abs(y - cy) - h >= s { return 0.0 }
     let r = lo(w, h)
     1.0 - step(0.0 - s, s, boxed(x - cx, y - cy, w, h, r))
+}
+
+fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+fn at8(x: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, i) }
+fn step8(b: f32, x: simd<f32, 8>, a: f32) -> simd<f32, 8> { let t = std.simd.f32x8.clamp((x - all8(a)) / all8(b - a), 0.0, 1.0); t * t * (all8(3.0) - all8(2.0) * t) }
+/// The nearest to its edge of eight points.
+fn most(far: [f32], at: u64) -> f32 { std.simd.f32x8.reduce_max(at8(far, at)) }
+/// Eight points well inside the bubble, side by side: what `paint` does with one, in the same order, so that nobody sees which did it.
+@overflow(wrap)
+fn eight(far: [f32], high: [f32], at: u64, gw: u64, slope: f32, mut o: [u8], to: u64) {
+    let none = all8(0.0)
+    let (hx, hy) = ((at8(high, at + 1) - at8(high, at - 1)) * all8(slope), (at8(high, at + gw) - at8(high, at - gw)) * all8(slope))
+    let n = all8(1.0) / std.simd.f32x8.sqrt(hx * hx + hy * hy + all8(9.0))
+    let (nx, ny, nz) = (none - hx * n, none - hy * n, all8(3.0) * n)
+    let e = std.simd.f32x8.max(none - at8(far, at), none)
+    let t = all8(0.12) + all8(0.72) * step8(20.0, e, 0.0)
+    let lit = all8(0.75) + all8(0.45) * std.simd.f32x8.max((ny * all8(0.0 - 0.6) - nx * all8(0.35) + nz * all8(0.75)) * all8(0.9756), none)
+    let (vx, vy, vz) = (all8(2.0) * nz * nx, all8(2.0) * nz * ny, all8(2.0) * nz * nz - all8(1.0))
+    let q = all8(1.0) / (vz + all8(0.55) + all8(0.0001))
+    // `lamp`, 0.40 wide and 0.20 high.
+    let (qx, qy) = (std.simd.f32x8.abs(vx * q + all8(0.32)) - all8(0.40) + all8(0.20), std.simd.f32x8.abs(vy * q + all8(0.74)) - all8(0.20) + all8(0.20))
+    let (ax, ay) = (std.simd.f32x8.max(qx, none), std.simd.f32x8.max(qy, none))
+    let away = std.simd.f32x8.sqrt(ax * ax + ay * ay) + std.simd.f32x8.min(std.simd.f32x8.max(qx, qy), none) - all8(0.20)
+    let r = all8(1.0) - nz
+    let g = (all8(1.0) - step8(0.10, away, 0.0 - 0.10)) * all8(0.80) + r * r * r * all8(0.30)
+    let all = std.simd.i32x8.splat(-16777216)
+    for c in 0..3u64 {
+        let v = std.simd.f32x8.clamp((all8(THIN[c]) + all8(DEEP[c] - THIN[c]) * t) * lit + g * all8(1.0 - 0.18 * (1.0 - THIN[c])), 0.0, 1.0)
+        all = all | (std.simd.f32x8.to_i32(v * all8(255.0) + all8(0.5)) << std.simd.i32x8.splat(8 * c.to_i32()))
+    }
+    std.simd.i32x8.store(all, mut o, to)
 }
 
 pub struct Picture { pub w: u64 = 0, pub h: u64 = 0, pub px: Vec<u8> = [] }
@@ -157,40 +235,60 @@ pub fn Liquid.paint(l: Liquid, under: f32) -> Picture needs { std.tasks.Tasks } 
     std.tasks.par_for_chunks_mut(mut far, gw * 8, { i: u64, mut o: [f32] => {
         for j in 0..o.len() / gw {
             let y = ((i * 8 + j).to_f32() - 0.5) / l.k
-            for x in 0..gw { o[j * gw + x] = l.field(s, (x.to_f32() - 0.5) / l.k, y) }
+            let (from, to, away) = l.near(y, gw)
+            for x in 0..from { o[j * gw + x] = away }
+            let g = Grain.row(y / 42.0 + l.time * 1.3)
+            for x in from..to { o[j * gw + x] = l.field(s, mut g, (x.to_f32() - 0.5) / l.k, y) }
+            for x in to..gw { o[j * gw + x] = away }
         }
     } })
     let bubble = l.shape == .Bubble
     let high = Vec.filled<f32>(gw * gh, 0.0)
-    std.tasks.par_for_chunks_mut(mut high, gw * 8, { i: u64, mut o: [f32] => {
+    if !l.plain { std.tasks.par_for_chunks_mut(mut high, gw * 8, { i: u64, mut o: [f32] => {
         for j in 0..o.len() / gw {
             let y = ((i * 8 + j).to_f32() - 0.5) / l.k
+            let g = Grain.row(y / 58.0 + l.time * 0.11)
             for x in 0..gw {
                 let e = 0.0 - far[(i * 8 + j) * gw + x]
                 if e <= 0.0 { continue }
                 let px = (x.to_f32() - 0.5) / l.k
                 let v = (if bubble { 17.0f32 } else { 16.0f32 }) * (1.0 - std.f32.exp(0.0 - e / (if bubble { 11.0f32 } else { 14.0f32 })))
-                if l.flood < 1.0 && e > 4.0 { v += (noise(px / 58.0 + l.time * 0.16, y / 58.0 + l.time * 0.11) - 0.5) * 3.0 * step(4.0, 30.0, e) * (1.0 - l.flood) }
+                if l.flood < 1.0 && e > 4.0 { v += (g.at(px / 58.0 + l.time * 0.16) - 0.5) * 3.0 * step(4.0, 30.0, e) * (1.0 - l.flood) }
                 if l.flood > 0.0 { v += wave(px, y, l.time) * l.flood * 17.0 * step(2.0, 60.0, e) }
                 o[j * gw + x] = v
             }
         }
-    } })
+    } }) }
     let px = Vec.filled<u8>(w * h * 4, 0)
     let slope = 1.5 * l.k
     let drop = (10.0 * l.k).to_u64()
+    let inner = bubble && !l.plain && l.flood <= 0.0
     std.tasks.par_for_chunks_mut(mut px, w * 32, { i: u64, mut o: [u8] => {
         for j in 0..o.len() / (w * 4) {
             let row = i * 8 + j
             let y = (row.to_f32() + 0.5) / l.k
+            let done: u64 = 0
             for x in 0..w {
+                if x < done { continue }
                 let at = (row + 1) * gw + x + 1
                 let d = far[at]
+                if inner && x + 8 <= w && d * l.k <= 0.0 - 0.5 && most(far, at) * l.k <= 0.0 - 0.5 {
+                    eight(far, high, at, gw, slope, mut o, (j * w + x) * 4)
+                    done = x + 8
+                    continue
+                }
+                if d >= 20.0 && (row + 1 < drop || far[at - drop * gw] >= 20.0) { continue }
                 // Its edge is as sharp as the picture allows.
                 let a = std.f32.clamp(0.5 - d * l.k, 0.0, 1.0)
                 let to = (j * w + x) * 4
                 let shade = if a < 1.0 && under > 0.0 && row + 1 >= drop { (1.0 - step(0.0 - 8.0, 20.0, far[at - drop * gw])) * under * (1.0 - a) } else { 0.0f32 }
                 if a <= 0.002 { o[to + 3] = (shade * 255.0).to_u8(); continue }
+                if l.plain {
+                    let rim = std.f32.clamp(1.5 + d * l.k, 0.0, 1.0)
+                    for c in 0..3u64 { o[to + c] = ((if bubble { PILL[c] + (RIM[c] - PILL[c]) * rim } else { FLAT[c] }) * a * 255.0 + 0.5).to_u8() }
+                    o[to + 3] = (std.f32.clamp(a + shade, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                    continue
+                }
                 let (hx, hy) = ((high[at + 1] - high[at - 1]) * slope, (high[at + gw] - high[at - gw]) * slope)
                 let n = 1.0 / root(hx * hx + hy * hy + 9.0)
                 let (nx, ny, nz) = (0.0 - hx * n, 0.0 - hy * n, 3.0 * n)
@@ -214,4 +312,17 @@ pub fn Liquid.paint(l: Liquid, under: f32) -> Picture needs { std.tasks.Tasks } 
         }
     } })
     Picture { w, h, px }
+}
+
+test "the ends of the bubble turn as their power says" {
+    for i in 0..101u64 {
+        let u = i.to_f32() / 100.0
+        for p in [2.0f32, 3.0] { assert std.f32.abs(bent(u, p) - std.f32.pow(1.0 + std.f32.pow(u, p), 1.0 / p)) < 0.000001 }
+    }
+}
+test "where the bubble is not looked at closely, there is nothing to see" {
+    let l = Liquid { shape: .Bubble, w: 540.0, h: 116.0, k: 1.0, x: 270.0, y: 66.0, hw: 60.0, hh: 27.0, kick: 1.0, base: 116.0 }
+    assert l.field(Still {}, mut Grain.row(0.0), 20.0, 10.0) >= 20.0
+    // As near the surface as it is far from the bubble: the surface alone.
+    assert l.field(Still {}, mut Grain.row(0.0), 20.0, 115.0) == 8.0
 }

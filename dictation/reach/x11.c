@@ -40,6 +40,8 @@ static struct {
     int xi, pipe[2];
     uint32_t a, b, grabbed;
     bool down[256], held, running, bar, touched;
+    // When the person typed last; 0: not yet.
+    volatile uint64_t typed;
     // What we type ourselves is heard too: until then, keys are not listened to.
     uint64_t deaf;
     Window called, bubble, icon;
@@ -109,6 +111,7 @@ static long process_of(Display *d, Window w) {
 }
 
 static void heard(uint32_t k, bool down) {
+    if (down && !ours(k)) R.typed = now_ms();
     if (!k) { R.touched |= down; if (down && R.held) say(REACH_OTHER); return; }
     bool again = R.down[k] == down;
     R.down[k] = down;
@@ -142,7 +145,8 @@ static void grab(void) {
 
 static Visual *deep(Display *d) { XVisualInfo v; return XMatchVisualInfo(d, DefaultScreen(d), 32, TrueColor, &v) ? v.visual : NULL; }
 static Window make(Display *d, Visual *v, uint32_t w, uint32_t h) {
-    XSetWindowAttributes a = { .override_redirect = True, .colormap = XCreateColormap(d, DefaultRootWindow(d), v, AllocNone), .event_mask = ButtonReleaseMask | ExposureMask | StructureNotifyMask };
+    // Without the press, the window manager would get the release too.
+    XSetWindowAttributes a = { .override_redirect = True, .colormap = XCreateColormap(d, DefaultRootWindow(d), v, AllocNone), .event_mask = ButtonPressMask | ButtonReleaseMask | ExposureMask | StructureNotifyMask };
     return XCreateWindow(d, DefaultRootWindow(d), 0, 0, w, h, 0, 32, InputOutput, v, CWOverrideRedirect | CWColormap | CWEventMask | CWBorderPixel | CWBackPixel, &a);
 }
 static void put(Display *d, Window to, Visual *v, const uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -466,7 +470,8 @@ int32_t dictation_reach_write(const uint8_t *text, uint64_t len, uint64_t front)
             }
         }
         XSync(d, False);
-        usleep(30000);
+        // A key means what it means when the app reads it: a busy one is given time, before the keys are other characters.
+        usleep(150000);
     }
     for (int i = 0; i < n; i++) { KeySym none[2] = { NoSymbol, NoSymbol }; XChangeKeyboardMapping(d, spare[i], 2, none, 1); }
     XSync(d, False);
@@ -676,4 +681,20 @@ void dictation_reach_copy(const uint8_t *text, uint64_t len) {
 
 void dictation_reach_give_back(void) { malloc_trim(0); }
 uint32_t dictation_reach_touched(void) { bool t = R.touched; R.touched = false; return t; }
+uint32_t dictation_reach_typed(void) { uint64_t at = R.typed, now = now_ms(); return !at || now - at > UINT32_MAX ? UINT32_MAX : (uint32_t)(now - at); }
+
+// X11 apps do not say what they hold. For trials, the file BLOODTYPE_FIELD stands for the place where the words are written.
+static bool read_wanted;
+void dictation_reach_follow(const uint8_t *text, uint64_t len) { (void)text; (void)len; read_wanted = false; }
+void dictation_reach_reread(void) { read_wanted = getenv("BLOODTYPE_FIELD") != NULL; }
+uint64_t dictation_reach_reading(uint8_t *to, uint64_t cap) {
+    FILE *f = read_wanted ? fopen(getenv("BLOODTYPE_FIELD"), "rb") : NULL;
+    read_wanted = false;
+    if (!f) return 0;
+    uint64_t n = fread(to, 1, cap, f);
+    fclose(f);
+    return n + 1;
+}
+uint32_t dictation_reach_follows(void) { return getenv("BLOODTYPE_FIELD") != NULL; }
+void dictation_reach_unfollow(void) { read_wanted = false; }
 uint32_t dictation_reach_allowed(uint32_t ask) { (void)ask; return 1; }

@@ -1,13 +1,13 @@
 #!/bin/sh
 # A whole dictation on a screen nobody sees: the key is held, a recorded voice is the microphone, and the words must arrive
 # in a terminal. try-linux.sh PROGRAM MODELS_FOLDER VOICE.wav OUT_FOLDER
-# MODEL=parakeet-v3 for that model, whose file is then in the folder.
+# PEOPLE=true to be told who speaks. MODEL=parakeet-v3 for that model, whose file is then in the folder.
 # Needs Xvfb, openbox, xterm, xdotool, scrot, pulseaudio, ffmpeg.
 set -e
 app=$1 models=$2 voice=$3 out=$4
 mkdir -p "$out"; rm -rf "$out/home"; mkdir -p "$out/home"
 ln -s "$models" "$out/home/models"
-printf '{"keys":[228],"speaks":"%s","model":"%s","kept":30,"mends":[],"never":[]}' "${SPEAKS-fr}" "$MODEL" > "$out/home/choices.json"
+printf '{"keys":[228],"speaks":"%s","model":"%s","people":%s,"kept":30,"mends":[],"never":[]}' "${SPEAKS-fr}" "$MODEL" "${PEOPLE-false}" > "$out/home/choices.json"
 export DISPLAY=:${SCREEN-88} BLOODTYPE_HOME="$out/home" XDG_RUNTIME_DIR="$out/run" PULSE_SERVER="unix:$out/run/pulse/native" LANG=fr_FR.UTF-8 HOME="$out/home"
 mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 all=

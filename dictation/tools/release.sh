@@ -1,6 +1,6 @@
 #!/bin/bash
 # release.sh OUT_FOLDER: what people download for Windows and Linux, and the source that goes with it, made under Linux.
-# Needs what build-windows.sh needs, plus patchelf and zip. The Mac's is made by mac-release.sh, on a Mac.
+# Needs what build-windows.sh, build-linux.sh and build-wgpu.sh need, plus patchelf and zip. The Mac's is made by mac-release.sh, on a Mac.
 # The names never change from one version to the next, so that a page can point at them; SHA256SUMS says which file is which.
 set -eo pipefail
 cd "$(dirname "$0")/../.."; OUT=$(realpath -m "$1"); mkdir -p "$OUT"
@@ -38,8 +38,8 @@ find "$D/w" -exec touch -d "@$when" {} +
 rm -f "$OUT/bloodtype-windows-x64.zip"; (cd "$D/w" && zip -qrX9 "$OUT/bloodtype-windows-x64.zip" Bloodtype)
 
 l="$D/l/bloodtype"; mkdir -p "$l/lib"
-BLOOD_CPU=x86-64-v3 blood build dictation.app.main --release -o "$l/bloodtype" | tail -1
-cp /usr/local/lib/libwgpu_native.so "$l/lib/"
+dictation/tools/build-linux.sh "$l/bloodtype" | tail -1
+dictation/tools/build-wgpu.sh "$l/lib/libwgpu_native.so" 2>&1 | tail -1
 cp dictation/logo/bloodtype.png "$l/"
 # Its graphics library is beside it; the others come with every desktop.
 patchelf --set-rpath '$ORIGIN/lib' "$l/bloodtype"
@@ -69,7 +69,7 @@ cat > "$s/README.md" <<T
 
 The whole source of the app. Apache License 2.0; \`pkg/\` comes from Blood, under MIT.
 
-- Linux: \`tools/setup-linux.sh\`, then \`BLOOD_CPU=x86-64-v3 blood build dictation.app.main --release -o bloodtype\`
+- Linux: \`tools/setup-linux.sh\`, then \`BLOOD_CPU=x86-64-v3 blood build dictation.app.main --release -o bloodtype\`; smaller, with Clang 19 and lld: \`dictation/tools/build-linux.sh bloodtype\`
 - Windows, from Linux: \`dictation/tools/build-windows.sh OUT\`
 - Mac: \`dictation/tools/mac-app.sh OUT\`
 

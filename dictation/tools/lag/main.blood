@@ -1,0 +1,41 @@
+/// lag PACK VAD LANGUAGE VOICE.wav...: a line each time what is shown changes, as `ms|sure words|words heard once|ms of sound heard|when
+/// the last of these words was over`, and before
+/// each file its name; last, the words and when each was over. The time is the one the person would read on a clock: a piece of 50 ms is only heard once it was said,
+/// and once what came before was computed.
+namespace dictation.tools.lag
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { go() } }
+
+fn go() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a.clone()) }
+    if args.len() < 4 { return 2 }
+    let m = try { ears.voice.models(args[0], ears.voice.read(args[1])?)? } catch { e => { std.sys.Stdio.eprintln(e.why); return 1 } }
+    let l = ears.voice.language_of(m, args[2]) ?? return 1
+    for file in args[3..] {
+        let x = ears.voice.sound(file) catch { e => { std.sys.Stdio.eprintln(e.why); continue } }
+        say("# $file ${x.len() / 16}")
+        let v = ears.voice.Voice.new(m, l)
+        let now: u64 = 0
+        let at: u64 = 0
+        while at < x.len() {
+            // All that was said meanwhile is heard at once, as in the app.
+            let due = std.num.min(at + 800, x.len()) * 62500
+            if now < due { now = due }
+            let to = std.num.min(std.num.max(now / 62500 / 800 * 800, at + 800), x.len())
+            let t = std.sys.Clock.now()
+            let new = v.hear(m, x[at..to])
+            now += std.sys.Clock.now() - t
+            at = to
+            if new { say("${now / 1000000}|${v.words()}|${v.guess()}|${at / 16}|${if v.maybe.len() > 0 { (v.maybe[v.maybe.len() - 1].end * 1000.0).to_i64() } else { 0 }}") }
+        }
+        let _ = v.end(m)
+        // When each word was over, in milliseconds.
+        let ends: Vec<str> = []
+        for w in v.shown { ends.push("${(w.end * 1000.0).to_i64()}") }
+        say("end|${v.words()}|${std.text.join(ends, " ")}")
+    }
+    0
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch { _ => {} } }

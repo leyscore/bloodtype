@@ -1,0 +1,363 @@
+//! Who speaks when: NVIDIA's Nemotron 3 Diarization, written from the published architecture (Streaming
+//! Sortformer). For every 10 ms of sound it tells how likely each of eight people is to speak, several at
+//! once when they talk over one another. People are numbered as they come in. It knows voices apart, not whose
+//! they are.
+//!
+//! A long sound is heard in chunks. Each one is heard after a few moments kept from what came before, chosen so that
+//! everybody heard so far is among them: this is how a person keeps the same number all along.
+namespace ears.who
+
+/// The most people told apart.
+pub const PEOPLE: u64 = 8
+/// Frames of 10 ms in a row of the model.
+const DOWN: u64 = 8
+const HOP: u64 = 160
+/// Rows heard at once (27.2 s), and those heard ahead of their turn (3.2 s).
+const CHUNK: u64 = 340
+const AHEAD: u64 = 40
+/// The same while people speak (8 s and 2 s): as right, and less is looked at again each time.
+const LIVE_CHUNK: u64 = 100
+const LIVE_AHEAD: u64 = 25
+/// Rows kept as they came (3.2 s), and how many leave together once there are more.
+const RECENT: u64 = 40
+const LEAVE: u64 = 300
+/// Rows chosen to remember everybody by (21 s): each person has as many, one of them a silence.
+const KEPT: u64 = 264
+const EACH: u64 = KEPT / PEOPLE - 1
+
+struct Layer { look: ears.fast.Turned, norm: ears.fast.Norm, up: ears.linear.Linear, down: ears.linear.Linear }
+
+pub struct Who {
+    window: Vec<f32>,
+    turn: Vec<f32>,
+    bands: Vec<ears.fast.Band>,
+    stack: ears.linear.Linear,
+    first: ears.fast.Norm,
+    layers: Vec<Layer>,
+    last: ears.fast.Norm,
+    narrow: ears.linear.Linear,
+    /// A row, the one before and the one after, into eight.
+    spread: ears.linear.Linear,
+    mix: ears.linear.Linear,
+    out: ears.linear.Linear,
+    silence: Vec<f32>,
+    d: u64,
+}
+
+/// What is known of the people heard so far.
+pub struct Room {
+    kept: Vec<f32>,
+    /// How likely each person was to speak in the kept rows.
+    kept_p: Vec<f32>,
+    /// The kept rows were chosen: they do not follow one another any more.
+    chosen: bool,
+    recent: Vec<f32>,
+    /// Rows heard so far.
+    rows: u64,
+    /// Rows whose sound is not given any more.
+    gone: u64,
+    chunk: u64,
+    ahead: u64,
+    /// How likely each of `PEOPLE` is to speak, every 10 ms.
+    pub chances: Vec<f32>,
+}
+
+pub fn Room.new() -> Room { Room { kept: Vec.new(), kept_p: Vec.new(), chosen: false, recent: Vec.new(), rows: 0, gone: 0, chunk: CHUNK, ahead: AHEAD, chances: Vec.new() } }
+/// For people who are speaking now, with `guess`.
+pub fn Room.live() -> Room {
+    let r = Room.new()
+    r.chunk = LIVE_CHUNK
+    r.ahead = LIVE_AHEAD
+    r
+}
+
+fn Layer.add_to(l: Layer, mut x: [f32], t: u64, d: u64, by: [f32]) needs { std.tasks.Tasks } {
+    l.look.add_to(mut x, t, d, by)
+    let b = ears.par.block(t, 2 * t * d * l.up.n())
+    std.tasks.par_for_chunks_mut(mut x, b * d, { _: u64, mut o: [f32] => {
+        let r = o.len() / d
+        let y = o.to_vec()
+        l.norm.run(mut y)
+        let z = l.up.here(y, r)
+        ears.num.gelu(mut z)
+        ears.num.add(mut o, l.down.here(z, r))
+    } })
+}
+
+/// Rows `from` to `to` of the sound, zeros past its end.
+fn Who.rows(m: Who, x: [f32], from: u64, to: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let wide = DOWN * m.bands.len()
+    let seen = Vec.filled<f32>((to - from) * wide, 0.0)
+    let all = x.len() / HOP
+    let b = ears.par.block(to - from, (to - from) * DOWN * 20000)
+    std.tasks.par_for_chunks_mut(mut seen, b * wide, { c: u64, mut o: [f32] => {
+        let n = m.bands.len()
+        for j in 0..o.len() / n {
+            let i = (from + c * b) * DOWN + j
+            if i < all { ears.fast.frame(m.window, m.turn, m.bands, x, i, mut o[j * n..(j + 1) * n]) }
+        }
+    } })
+    m.stack.apply(seen, to - from)
+}
+
+/// How likely each person is to speak in `t` rows heard together, for each of their 10 ms.
+fn Who.look(m: Who, rows: [f32], t: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = m.d
+    let x = rows.to_vec()
+    m.first.run(mut x)
+    let by = ears.fast.turns(0, t, d / m.layers[0].look.heads)
+    for l in m.layers { l.add_to(mut x, t, d, by) }
+    m.last.run(mut x)
+    let y = m.narrow.apply(x, t)
+    let e = m.narrow.n()
+    let near = Vec.filled<f32>(t * 3 * e, 0.0)
+    for i in 0..t { for j in 0u64..3 {
+        if i + j < 1 || i + j > t { continue }
+        for c in 0..e { near[(i * e + c) * 3 + j] = y[(i + j - 1) * e + c] }
+    } }
+    let z = m.spread.apply(near, t)
+    ears.fast.relu(mut z)
+    let z = m.mix.apply(z, t * DOWN)
+    ears.fast.relu(mut z)
+    let p = m.out.apply(z, t * DOWN)
+    ears.num.sigmoids(mut p)
+    p
+}
+
+/// Hears `x`, the whole sound so far (16 kHz), as far as whole chunks go; to its end when nothing more will `end` it.
+/// Always give it from the start, or from what `forget` left: what was heard is not heard again.
+pub fn Who.hear(m: Who, mut r: Room, x: [f32], end: bool) needs { std.tasks.Tasks } {
+    let d = m.d
+    loop {
+        // a row needs samples a little past it, but at the end
+        let ready = r.gone + (if end { (x.len() / HOP + DOWN - 1) / DOWN } else { whole(x) })
+        if r.rows >= ready || !end && ready < r.rows + r.chunk + r.ahead { return }
+        let n = std.num.min(r.chunk, ready - r.rows)
+        let to = std.num.min(r.rows + n + r.ahead, ready)
+        let new = m.rows(x, r.rows - r.gone, to - r.gone)
+        let (p, before) = m.after(r, new)
+        ears.num.append(mut r.chances, p[before * DOWN * PEOPLE..(before + n) * DOWN * PEOPLE])
+        r.rows += n
+        r.remember(m, new[..n * d], p)
+        if r.rows == ready && end { r.chances.truncate((r.gone * DOWN + x.len() / HOP) * PEOPLE) }
+    }
+}
+
+/// The rows of `x` that are there for good, more sound or not: a row needs samples a little past it.
+fn whole(x: [f32]) -> u64 { if x.len() > 200 { (x.len() - 200) / HOP / DOWN } else { 0 } }
+
+/// What is found in `new` rows and in those kept before them, and how many those are.
+fn Who.after(m: Who, r: Room, new: [f32]) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let all = r.kept.clone()
+    ears.num.append(mut all, r.recent)
+    ears.num.append(mut all, new)
+    (m.look(all, all.len() / m.d), (r.kept.len() + r.recent.len()) / m.d)
+}
+
+/// While people speak: what can be told by now of the sound that `hear` still waits to know better, in what follows
+/// `chances`. The same sound is looked at again next time.
+pub fn Who.guess(m: Who, r: Room, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = r.gone + whole(x)
+    if n <= r.rows { return Vec.new() }
+    let (p, before) = m.after(r, m.rows(x, r.rows - r.gone, n - r.gone))
+    p[before * DOWN * PEOPLE..].to_vec()
+}
+
+/// How many samples at the start of the sound will not be asked for again. Once they are dropped from it, `forget` them.
+pub fn Room.past(r: Room) -> u64 { if r.rows > r.gone + 2 { (r.rows - r.gone - 2) * DOWN * HOP } else { 0 } }
+/// `samples`: a whole number of 80 ms, `past()` at most.
+pub fn Room.forget(mut r: Room, samples: u64) { r.gone += samples / (DOWN * HOP) }
+
+/// `new` rows were heard; `p`: what was found in them, and in those before.
+fn Room.remember(mut r: Room, m: Who, new: [f32], p: [f32]) {
+    let d = m.d
+    let kept = r.kept.len() / d
+    ears.num.append(mut r.recent, new)
+    let n = r.recent.len() / d
+    if n <= RECENT { return }
+    let gone = std.num.min(std.num.max(LEAVE, n - RECENT), n)
+    let mean = Vec.filled<f32>((kept + gone) * PEOPLE, 0.0)
+    for i in 0..(kept + gone) * DOWN { for k in 0..PEOPLE { mean[i / DOWN * PEOPLE + k] += p[i * PEOPLE + k] / 8.0 } }
+    // once chosen, rows are not in their order: what was found in them at first is right
+    if r.chosen { ears.num.put(mut mean[..kept * PEOPLE], r.kept_p) }
+    ears.num.append(mut r.kept, r.recent[..gone * d])
+    r.kept_p = mean
+    r.recent = r.recent[gone * d..].to_vec()
+    if kept + gone <= KEPT { return }
+    let rows = Vec.with_capacity<f32>(KEPT * d)
+    let chances = Vec.with_capacity<f32>(KEPT * PEOPLE)
+    for i in choose(r.kept_p) {
+        if i is .Some(i) {
+            ears.num.append(mut rows, r.kept[i * d..(i + 1) * d])
+            ears.num.append(mut chances, r.kept_p[i * PEOPLE..(i + 1) * PEOPLE])
+        } else {
+            ears.num.append(mut rows, m.silence)
+            for _ in 0..PEOPLE { chances.push(0.0) }
+        }
+    }
+    r.kept = rows
+    r.kept_p = chances
+    r.chosen = true
+}
+
+/// Someone speaks from 10 ms `from` to `to`.
+pub struct Turn { pub who: u64, pub from: u64, pub to: u64 }
+
+/// Silences shorter than this within what one person says are not told (0.3 s), nor voices shorter than that (0.1 s).
+const BREATH: u64 = 30
+const LEAST: u64 = 10
+
+/// When each person speaks, by who starts first. Turns of two people may overlap: they spoke at once.
+pub fn turns(chances: [f32]) -> Vec<Turn> {
+    let n = chances.len() / PEOPLE
+    let out: Vec<Turn> = []
+    for k in 0..PEOPLE {
+        let own: Vec<Turn> = []
+        for i in 0..n {
+            if chances[i * PEOPLE + k] <= 0.5 { continue }
+            let last = own.len()
+            if last > 0 && i - own[last - 1].to < BREATH { own[last - 1].to = i + 1 } else { own.push(Turn { who: k, from: i, to: i + 1 }) }
+        }
+        for t in own { if t.to - t.from >= LEAST { out.push(Turn { who: k, from: t.from, to: t.to }) } }
+    }
+    out.sort_by({ a, b => if a.from < b.from || a.from == b.from && a.who < b.who { .Less } else { .Greater } })
+    out
+}
+
+/// Who has the floor at each 10 ms, and `None` when nobody speaks: a person keeps it until they stop, whoever talks
+/// over them.
+pub fn floor(chances: [f32]) -> Vec<Option<u64>> {
+    let n = chances.len() / PEOPLE
+    let out = Vec.filled<Option<u64>>(n, .None)
+    let on = Vec.filled<bool>(n * PEOPLE, false)
+    for t in turns(chances) { for i in t.from..t.to { on[i * PEOPLE + t.who] = true } }
+    let now: Option<u64> = .None
+    for i in 0..n {
+        if now is .Some(k) { if on[i * PEOPLE + k] { out[i] = now; continue } }
+        now = .None
+        let best: f32 = 0.0
+        for k in 0..PEOPLE { if on[i * PEOPLE + k] && chances[i * PEOPLE + k] > best { best = chances[i * PEOPLE + k]; now = .Some(k) } }
+        out[i] = now
+    }
+    out
+}
+
+const NEVER: f32 = -1000000.0
+
+/// The `KEPT` rows that tell people apart best, person after person, `None` for a silence. `p`: how likely each
+/// person is to speak in each row. A row is good for a person who speaks in it for sure, and alone.
+fn choose(p: [f32]) -> Vec<Option<u64>> {
+    let n = p.len() / PEOPLE
+    let half: f32 = 0.6931472
+    let score = Vec.filled<f32>(PEOPLE * n, NEVER)
+    for i in 0..n {
+        let alone: f32 = 0.0
+        for k in 0..PEOPLE { alone += ears.num.log((1.0 - p[i * PEOPLE + k]).max(0.25)) }
+        for k in 0..PEOPLE {
+            let q = p[i * PEOPLE + k]
+            if q > 0.5 { score[k * n + i] = ears.num.log(q.max(0.25)) - ears.num.log((1.0 - q).max(0.25)) + alone + half }
+        }
+    }
+    for k in 0..PEOPLE {
+        let s = score[k * n..(k + 1) * n].to_vec()
+        let good: u64 = 0
+        for v in s { if v > 0.0 { good += 1 } }
+        // with enough of the good ones, the others go
+        if good >= EACH / 2 { for i in 0..n { if s[i] <= 0.0 { s[i] = NEVER } } }
+        // the latest are liked a little better
+        for i in KEPT..n { if s[i] > NEVER { s[i] += 0.05 } }
+        // so that nobody is forgotten, the best of each person come before what others have more of
+        for i in best(s, EACH * 3 / 4) { s[i] += 2.0 * half }
+        for i in best(s, EACH * 3 / 2) { s[i] += half }
+        ears.num.put(mut score[k * n..(k + 1) * n], s)
+    }
+    let taken = Vec.filled<bool>(PEOPLE * n, false)
+    for i in best(score, KEPT - PEOPLE) { taken[i] = true }
+    let out: Vec<Option<u64>> = []
+    for k in 0..PEOPLE {
+        for i in 0..n { if taken[k * n + i] { out.push(.Some(i)) } }
+        out.push(.None)
+    }
+    while out.len() < KEPT { out.push(.None) }
+    out
+}
+
+/// Where the `n` largest of `s` are, or fewer: not those that are `NEVER`.
+fn best(s: [f32], n: u64) -> Vec<u64> {
+    let at: Vec<u64> = []
+    for i in 0..s.len() { if s[i] > NEVER { at.push(i) } }
+    at.sort_by({ a, b => if s[a] > s[b] || s[a] == s[b] && a < b { .Less } else { .Greater } })
+    at.truncate(std.num.min(n, at.len()))
+    at
+}
+
+/// The model of the GGUF file whose bytes are `b`.
+pub fn Who.load(b: [u8]) -> Who needs { std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let g = ears.gguf.Gguf.parse(b)?
+    if g.word("general.architecture", "") != "sortformer" || g.word("sortformer.encoder.type", "") != "transformer_rope" || g.setting("sortformer.num_speakers", 1, 64)? != PEOPLE {
+        fail ears.tensors.Wrong { why: "model file: not the one that tells people apart (Nemotron 3 Diarization)" }
+    }
+    let d = g.setting("sortformer.encoder.d_model", 32, 4096)?
+    let wide = g.setting("sortformer.encoder.d_ff", 32, 16384)?
+    let heads = g.setting("sortformer.encoder.n_heads", 1, 64)?
+    let bins = g.setting("sortformer.encoder.feat_in", 8, 512)?
+    let e = g.setting("sortformer.transformer.hidden_size", 8, 4096)?
+    if d % heads != 0 || d / heads % 8 != 0 { fail ears.tensors.shape() }
+    let which: Vec<u64> = []
+    for l in 0..g.setting("sortformer.encoder.n_layers", 1, 128)? { which.push(l) }
+    let read = std.tasks.par_map_dynamic(which, 1) { l => found(g, b, l, d, wide, heads) }
+    let layers: Vec<Layer> = []
+    for i in 0..read.len() {
+        if read[i].wrong != "" { fail ears.tensors.Wrong { why: read[i].wrong.clone() } }
+        layers.append_move(std.mem.take(mut read[i].layer))
+    }
+    Who {
+        window: ears.fast.window(),
+        turn: ears.fbank.turns(),
+        bands: ears.fast.bands_of(bins, 512),
+        stack: g.linear(b, "encoder.pre_encode.proj", d, DOWN * bins)?,
+        first: ears.fast.Norm.load(g, b, "encoder.embed_norm", d)?,
+        layers,
+        last: ears.fast.Norm.load(g, b, "encoder.final_norm", d)?,
+        narrow: g.linear(b, "encoder_proj", e, d)?,
+        spread: g.floats(b, "subpixel_upsample", DOWN * e, 3 * e)?,
+        mix: g.floats(b, "head.first_hidden_to_hidden", e, e)?,
+        out: g.floats(b, "head.single_hidden_to_spks", PEOPLE, e)?,
+        silence: g.vec(b, "learnable_sil_emb", d)?,
+        d,
+    }
+}
+
+/// A layer read on one of the threads, or what is wrong with it.
+struct Found { layer: Vec<Layer>, wrong: str }
+
+fn found(g: ears.gguf.Gguf, b: [u8], l: u64, d: u64, wide: u64, heads: u64) -> Found {
+    let x = Layer.load(g, b, "encoder.layers.$l", d, wide, heads) catch { e => return Found { layer: Vec.new(), wrong: e.why } }
+    Found { layer: [x], wrong: "" }
+}
+
+fn Layer.load(g: ears.gguf.Gguf, b: [u8], k: str, d: u64, wide: u64, heads: u64) -> Layer fails { ears.tensors.Wrong } {
+    Layer {
+        look: ears.fast.Turned {
+            norm: ears.fast.Norm.load(g, b, "$k.norm1", d)?,
+            qkv: g.linear(b, "$k.attn.w_qkv", 3 * d, d)?,
+            sized: Vec.new(),
+            out: g.linear(b, "$k.attn.out_proj", d, d)?,
+            heads,
+        },
+        norm: ears.fast.Norm.load(g, b, "$k.norm2", d)?,
+        up: g.linear(b, "$k.ffn.net.0", wide, d)?,
+        down: g.linear(b, "$k.ffn.net.3", d, wide)?,
+    }
+}
+
+/// The model in the file `path`.
+pub fn open(path: str) -> Who needs { std.sys.Fs, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => fail ears.tensors.Wrong { why: "$path: cannot be read" } }
+    let m = Who.load(file.view_of()) catch { e => {
+        file.close() catch { _ => {} }
+        fail ears.tensors.Wrong { why: "$path: ${e.why}" }
+    } }
+    file.close() catch { _ => {} }
+    m
+}

@@ -1,0 +1,73 @@
+/// measure lid MODELS FILE... : the language of each file and how sure.
+/// measure live MODELS PACK LANG FILE... : each file as a live voice, 40 ms at a time, with a clock that stands still. A line each time the words
+/// shown change (`+ milliseconds words`), then `= words`.
+namespace dictation.measure
+
+layer Still: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { 0 }
+    ..
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { begin() } }
+fn begin() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(a) { args.push(a.clone()) }
+    try { run(args)?; 0 } catch { e => { std.sys.Stdio.eprintln(e.why); 1 } }
+}
+/// measure bubble K OUT: 240 pictures of the bubble, from its rise to its flight, and how long they took; one in 12 kept in OUT.
+fn bubble(k: f32, out: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let all: Vec<u8> = []
+    let spent: u64 = 0
+    for i in 0..240u64 {
+        let t = i.to_f32() / 60.0
+        // Up in a quarter of a second, wider and wider, then a drop, that beats, then flies.
+        let up = std.f32.clamp(t * 4.0, 0.0, 1.0)
+        let (hw, hh) = if i < 180 { (35.0 + up * 25.0 + std.f32.clamp(t - 0.3, 0.0, 3.0) * 65.0, 27.0f32) } else { (12.0 + 1.5 * std.f32.sin(t * 7.0), 12.0 + 1.5 * std.f32.sin(t * 7.0)) }
+        let kick = std.f32.abs(std.f32.sin(t * 5.0)) * (if i % 60 < 40 { 1.0 } else { 0.0 })
+        let l = if i < 220 { dictation.art.Liquid { shape: .Bubble, w: 540.0, h: 116.0, k, time: t, x: 270.0, y: 160.0 - up * 94.0, hw, hh, r: std.f32.min(19.0, hh), kick, base: 116.0 } } else {
+            let x = 40.0 + (i - 220).to_f32() * 2.0
+            dictation.art.Liquid { shape: .Bubble, w: 132.0, h: 132.0, k, time: t, base: 140.0, balls: [dictation.art.Ball { x, y: 66.0, r: 12.0 }, dictation.art.Ball { x: x - 12.0, y: 70.0, r: 8.6 }, dictation.art.Ball { x: x - 22.0, y: 74.0, r: 5.0 }] }
+        }
+        let at = std.perf.now_ns()
+        let p = l.paint(0.25)
+        spent += std.perf.now_ns() - at
+        if i % 12 == 5 { for b in p.px { all.push(b) } }
+    }
+    say("${spent / 240000} us a picture")
+    std.sys.Fs.write(out, all) catch { _ => {} }
+}
+fn run(args: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { ears.tensors.Wrong } {
+    if args[0] == "bubble" { bubble(if args[1] == "2" { 2.0 } else { 1.0 }, args[2]); return }
+    let vad = ears.voice.read("${args[1]}/silero_vad.onnx")?
+    if args[0] == "lid" {
+        let g = ears.lid.Guesser.parse(ears.voice.read("${args[1]}/tinylid.bin")?, ears.vad.Vad.from_onnx(vad)?)?
+        for f in args[2..] {
+            let x = ears.voice.sound(f)?
+            for n in [24000u64, 48000, 96000, 320000] {
+                if n < 320000 && n > x.len() { continue }
+                let t = std.perf.now_ns()
+                match g.likeliest(x[..std.num.min(n, x.len())]) { .Some(l) => say("$f $n ${l.0} ${l.1} ${(std.perf.now_ns() - t) / 1000}"), .None => say("$f $n - 0 0") }
+            }
+        }
+        return
+    }
+    let m = ears.voice.models("${args[1]}/${args[2]}.tzf", vad)?
+    let l = ears.voice.language_of(m, args[3]) ?? 0
+    for f in args[4..] {
+        let x = ears.voice.sound(f)?
+        provide { Still } { live(f, m, l, x) }
+    }
+}
+fn live(f: str, m: ears.session.Models, l: u64, x: [f32]) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let v = ears.voice.Voice.new(m, l)
+    say("# $f ${x.len() / 16}")
+    let at: u64 = 0
+    while at < x.len() {
+        let end = std.num.min(at + 640, x.len())
+        if v.hear(m, x[at..end]) { say("+ ${end / 16} ${v.words()}") }
+        at = end
+    }
+    let _ = v.end(m)
+    say("= ${v.words()}")
+}
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$s\n")) catch { _ => {} } }

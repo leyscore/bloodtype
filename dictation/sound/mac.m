@@ -154,7 +154,8 @@ void dictation_sound_play(const int16_t *from, uint64_t n) {
     if (AudioQueueAllocateBuffer(M.out, (UInt32)(n * 2), &b) != noErr) return;
     memcpy(b->mAudioData, from, n * 2);
     b->mAudioDataByteSize = (UInt32)(n * 2);
-    if (AudioQueueEnqueueBuffer(M.out, b, 0, NULL) == noErr) AudioQueueStart(M.out, NULL);
+    // Stops once it is played: a queue that goes on keeps the loudspeakers, and the Mac, awake.
+    if (AudioQueueEnqueueBuffer(M.out, b, 0, NULL) == noErr && AudioQueueStart(M.out, NULL) == noErr) { AudioQueueFlush(M.out); AudioQueueStop(M.out, false); }
 }
 
 static struct { pthread_t t; bool going; Float32 was, low; } H;

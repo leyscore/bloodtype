@@ -21,7 +21,7 @@ enum Room { Said, Text, Tongues, Model, Tune }
 @derive(Copy, Eq)
 enum List { None, Microphone, Kept, Letters, Board }
 @derive(Copy, Eq)
-enum Flip { Live, Sounds, Boot, OnePress, Hush, Tidy, Mend, Small, NoStop, AsHeard, Renews, Calm }
+enum Flip { Live, Sounds, Boot, OnePress, Hush, Tidy, Mend, Small, NoStop, AsHeard, Renews, Calm, People, Learns, Drop }
 
 enum Msg {
     Beat
@@ -30,6 +30,10 @@ enum Msg {
     Tongue(str), Seek(str)
     Go(Room), Look(str), Copy(i64), Forget(i64), Raw(i64), ForgetAll
     Heard(u64, str), Written(u64, str), AddWord, DropWord(u64)
+    /// A dictation is put right: which one, what was written, what should be.
+    Amend(i64), Wrong(str), Right(str), Amended
+    /// Something that was learned leaves.
+    Unlearn(str, str)
     Turn(Flip), Trial(str)
     AddPlace, PlaceName(u64, str), TurnPlace(u64, Flip), DropPlace(u64)
     DropTongue(str)
@@ -83,6 +87,8 @@ linear struct Win {
     diary: Vec<Said>, diary_at: i64, looked: f32, most: u64
     offer_list: Vec<(str, str, u64)>, packs_here: Vec<(str, str, u64)>, zone: i64
     trial: str
+    /// What was learned; the dictation that is put right, the words that are wrong in it and those that are right.
+    follows: bool, lessons: Lessons, amends: i64, wrong: str, right: str
     /// Few effects.
     calm: bool
     /// The new version that is here.
@@ -128,7 +134,7 @@ pub fn window(page: str) -> u8 needs { dictation.reach.Native, dictation.sound.N
     let sh = ui.Window.open(900.0, 600.0, NAME, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 760.0, min_h_pt: 540.0 })
     if !sh.is_open() { std.sys.Stdio.eprintln("bloodtype: the window could not open"); return 2 }
     load_fonts(mut sh)
-    let bold = std.enc.base64_decode_vec(ONEST_SEMIBOLD, .Standard) catch { _ => [] }
+    let bold = unzipped(ONEST_SEMIBOLD)
     dictation.reach.use_font(bold)
     let _ = dictation.reach.begin(false)
     let words_ = std.sync.Channel.unbounded<str>()
@@ -139,7 +145,7 @@ pub fn window(page: str) -> u8 needs { dictation.reach.Native, dictation.sound.N
         c, ours, step: .Home, back: false, t: 0.0, all: 0.0, w: 900.0, h: 600.0, k: 1.0, head: "", sub: "", n: 0, signs: [], shown: [], worth: .More, sel: [], down: []
         board: dictation.art.Keyboard { room: dictation.art.room() }, board_at: 0.0, keys_picture: dictation.art.Picture {}, keys_image: ui.ImageId.none(), keys_new: false, keys_part: [], keys_k: 0.0
         pool: Pool {}, pool_image: ui.ImageId.none(), pool_new: false, logo: ui.ImageId.none(), white_logo: ui.ImageId.none(), hold: dictation.reach.Hold {}, ears: .None, fetch: .None, got: 0.0, fetching: "", fetch_failed: false, basics: false, bringing: "", opened: " ", models_here: [], lent: [], lent_at: 0, hears: false, waits: false, allowed: true
-        foreign: "", phrase: "", tongue: "", seek: "", room: page_of(page), list: .None, look: "", raw: 0, copied: 0, going: 0, diary: [], diary_at: 0, looked: 0.0, most: 60, offer_list: [], packs_here: [], zone: dictation.reach.zone(), trial: "", calm: false, fresh: fresh(), microphones: [], boots: false, now: 0, taps: 7, waves: [], coming: [], wave_at: 0.0, graph: 0.0, dropped: 0.0, known: -1.0, heard_in: "", leaves: false, says: []
+        foreign: "", phrase: "", tongue: "", seek: "", room: page_of(page), list: .None, look: "", raw: 0, copied: 0, going: 0, diary: [], diary_at: 0, looked: 0.0, most: 60, offer_list: [], packs_here: [], zone: dictation.reach.zone(), trial: "", follows: dictation.reach.can_follow(), lessons: lessons(), amends: 0, wrong: "", right: "", calm: false, fresh: fresh(), microphones: [], boots: false, now: 0, taps: 7, waves: [], coming: [], wave_at: 0.0, graph: 0.0, dropped: 0.0, known: -1.0, heard_in: "", leaves: false, says: []
     }
     s.sel = s.c.keys.clone()
     s.calm = s.c.is_calm()
@@ -282,10 +288,10 @@ fn Win.sees_pool(s: Win) -> bool { s.pool.grow + s.pool.flood > 0.004 || s.pool.
 
 /// The pictures that changed go to the window.
 fn Win.press_pictures(mut s: Win, mut sh: ui.Window) needs { ui.WindowHost, std.tasks.Tasks } {
-    if s.step == .Home && s.logo == ui.ImageId.none() { s.logo = sh.replace_image(s.logo, pixels_of(LOGO.2), LOGO.0, LOGO.1) }
+    if s.step == .Home && s.logo == ui.ImageId.none() { s.logo = sh.replace_image(s.logo, unzipped(LOGO.2), LOGO.0, LOGO.1) }
     if s.step == .Open && s.white_logo == ui.ImageId.none() {
         let px: Vec<u8> = []
-        for a in pixels_of(WHITE_LOGO.2) { for _ in 0..4u64 { px.push(a) } }
+        for a in unzipped(WHITE_LOGO.2) { for _ in 0..4u64 { px.push(a) } }
         s.white_logo = sh.replace_image(s.white_logo, px, WHITE_LOGO.0, WHITE_LOGO.1)
     }
     if s.sees_keys() && s.step != .Tongues && (s.keys_new || s.keys_part.len() > 0) {
@@ -311,7 +317,7 @@ fn Win.press_pictures(mut s: Win, mut sh: ui.Window) needs { ui.WindowHost, std.
         let home = s.step == .Home
         let w: f32 = if home { s.w - side_wide() } else { s.w }
         let h: f32 = if home { 196.0 } else { s.h }
-        let l = dictation.art.Liquid { w, h, k: if s.pool.flood > 0.02 { 0.75 } else { std.f32.min(s.k, 1.5) }, time: if s.calm { 0.0 } else { s.all }, x, y, hw, hh, grow: s.pool.grow, flood: s.pool.flood, kick: s.pool.kick, edge: s.pool.edge, cut: s.pool.cut }
+        let l = dictation.art.Liquid { w, h, plain: s.calm, k: if s.pool.flood > 0.02 { 0.75 } else { std.f32.min(s.k, 1.5) }, time: if s.calm { 0.0 } else { s.all }, x, y, hw, hh, grow: s.pool.grow, flood: s.pool.flood, kick: s.pool.kick, edge: s.pool.edge, cut: s.pool.cut }
         for b in s.pool.balls { l.balls.push(dictation.art.Ball { x: b.x, y: b.y, r: b.r }) }
         if s.graph > 0.004 { l.bars = s.bars(); l.gx = x; l.gy = s.line_at(); l.gap = GAP; l.reach = 1.0 - 0.55 * s.graph }
         let p = l.paint(0.22)
@@ -340,8 +346,8 @@ fn Win.bars(s: Win) -> Vec<f32> {
         if there_ <= 0.0 { half.push(-1.0); continue }
         let v = s.wave(k + 1) + (s.wave(k) - s.wave(k + 1)) * f
         // While it thinks, a wave runs along it; once the language is known, a stronger one.
-        if s.waits { let d = far - std.f32.fract(s.all * 0.9) * 30.0; v = std.f32.max(v, 0.34 * std.f32.exp(0.0 - d * d / 9.0)) }
-        if s.known >= 0.0 && s.known < 0.9 { let d = far - s.known * 34.0; v += 0.75 * std.f32.exp(0.0 - d * d / 7.0) * (1.0 - s.known) }
+        if s.waits && !s.calm { let d = far - std.f32.fract(s.all * 0.9) * 30.0; v = std.f32.max(v, 0.34 * std.f32.exp(0.0 - d * d / 9.0)) }
+        if s.known >= 0.0 && s.known < 0.9 && !s.calm { let d = far - s.known * 34.0; v += 0.75 * std.f32.exp(0.0 - d * d / 7.0) * (1.0 - s.known) }
         let end = far / (SIDE_BARS.to_f32() + 1.0)
         half.push((1.2 + 0.9 * std.f32.sin(s.all * 2.6 + far * 0.7) + 38.0 * std.f32.min(v, 1.0) * (1.0 - end * end)) * std.f32.min(there_ / 3.0, 1.0))
     }
@@ -369,7 +375,7 @@ fn Win.move_graph(mut s: Win, dt: f32) {
         for i in 0..std.num.min(s.waves.len(), SIDE_BARS + 1) { next.push(s.waves[i]) }
         s.waves = next
         // A loud word lets a drop fall.
-        if v > 0.42 && s.dropped > 0.32 && s.hears {
+        if v > 0.42 && s.dropped > 0.32 && s.hears && !s.calm {
             s.dropped = 0.0
             let side = std.f32.fract(s.all * 7.31) * 2.0 - 1.0
             s.pool.balls.push(Fly { x: s.w / 2.0 + side * GAP * 6.0, y: s.line_at() + 30.0 * v, r: 5.2, vy: 30.0, g: 900.0 })
@@ -392,7 +398,7 @@ fn Win.beat(mut s: Win, dt: f32) -> bool needs { std.os.Libc, dictation.reach.Na
     if s.step == .Home {
         s.forget_going()
         s.looked += dt
-        if s.looked > 1.0 { s.looked = 0.0; s.copied = 0; s.read_diary()
+        if s.looked > 1.0 { s.looked = 0.0; s.copied = 0; s.read_diary(); s.lessons = lessons()
             // An app that comes or goes while the page is looked at.
             s.lent_at += 1
             if s.room == .Model && s.lent_at % 4 == 0 { s.lent = others() }
@@ -401,7 +407,8 @@ fn Win.beat(mut s: Win, dt: f32) -> bool needs { std.os.Libc, dictation.reach.Na
         }
     }
     if s.step == .Open { s.opening(before_) }
-    if s.calm { s.pool.to_grow = 0.0; s.pool.to_kick = 0.0; s.pool.balls.clear() }
+    // Without effects there is no blood in the window either.
+    if s.calm { s.pool = Pool {} }
     // The keys on their way to us, and those that fall.
     let near = false
     for i in 0..s.board.caps.len() {

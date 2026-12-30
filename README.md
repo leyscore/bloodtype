@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/numbers.webp" width="100%" alt="5.6 MB, the whole app on a Mac. 100 ms for 12 s of voice with TinyASR, the default. 19 MB of memory at rest, 2 minutes after a dictation. 0 words sent away: no account, no server.">
+  <img src="docs/numbers.webp" width="100%" alt="4.4 MB, the whole app on a Mac. 100 ms for 12 s of voice with TinyASR, the default. 23 MB of memory at rest, 2 minutes after a dictation. 0 words sent away: no account, no server.">
 </p>
 
 <p align="center">
@@ -47,6 +47,14 @@
   <tr>
     <td width="50%" valign="top"><strong>Clean text</strong><br />"Um", "uh" and words said twice are left out. Your own names are spelled your way. Each app can have its manner: all lowercase, no period at the end, or exactly what you said.</td>
     <td width="50%" valign="top"><strong>Out of the way</strong><br />It stays in the menu bar, or near the clock. The model leaves memory 90 seconds after your last dictation. Your dictations are kept on your computer, for as long as you choose.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><strong>Whisper</strong><br />Speak very low on a train or in an open office: the words come all the same.</td>
+    <td width="50%" valign="top"><strong>Who speaks</strong><br />Turn it on for a meeting: as soon as a second person is heard, each line begins with who said it, up to eight people.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><strong>Learns your names</strong><br />Turn it on, correct a name after a dictation, and it is spelled your way from then on. What it learns stays on your computer.</td>
+    <td width="50%" valign="top"><strong>As plain as you like</strong><br />A small drop says that the microphone listens. It can be turned off, and Reduce effects gives a quiet bubble without the blood.</td>
   </tr>
 </table>
 
@@ -78,8 +86,8 @@ Bloodtype was timed just before 0.1.0. Hex 4 is 4.0.0-beta.5, Handy is 0.10.3.
 | App on disk, without a model | **5.6 MB** | 23.1 MB | 33.7 MB | 120.2 MB |
 | Download, zipped | **3.2 MB** | 13.1 MB | 15.4 MB | |
 
-Memory of Bloodtype on the same Mac, all its processes: 14 MB before the first dictation, 186 MB while speaking, 233 MB just
-after, 19 MB two minutes after.
+Memory of Bloodtype 0.2.0 on the same Mac, all its processes, on 30 December 2026: 14 MB before the first dictation, about
+120 MB while speaking, up to 205 MB just after, 23 MB two minutes after.
 
 </details>
 
@@ -116,7 +124,7 @@ they are. Keep a copy before you remove the other app, or download another here.
 
 The last three columns are wrong words in 100, over 138 recorded voices: lower is better, – was not measured.
 
-The engine that runs them is written in Blood too. It is in [dictation/ears](dictation/ears).
+The engine that runs them is written in Blood too. It is in [dictation/ears](dictation/ears). To use it in your own app: [blood-stt](https://github.com/forktheseguys/blood-stt).
 
 <a id="in-the-terminal"></a>
 
@@ -134,6 +142,7 @@ The same app writes down your recordings:
 ```sh
 bloodtype transcribe talk.wav
 bloodtype transcribe talk.wav --language fr --model parakeet-v3 --download --json
+bloodtype transcribe meeting.wav --speakers
 bloodtype history croissant
 ```
 
@@ -173,6 +182,8 @@ With [Blood](https://github.com/anomalyco/blood) 0.0.23:
 # Linux
 tools/setup-linux.sh
 BLOOD_CPU=x86-64-v3 blood build dictation.app.main --release -o bloodtype
+# Smaller, with Clang 19 and lld
+dictation/tools/build-linux.sh bloodtype
 
 # Windows, from Linux
 dictation/tools/build-windows.sh OUT

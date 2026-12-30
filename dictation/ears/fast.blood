@@ -21,7 +21,9 @@ pub struct Ear {
     /// One, and the layers; none of them when the graphics card has them.
     sub: Vec<Sub>,
     layers: Vec<Layer>,
-    card: Option<ears.card.Card>,
+    card: Vec<ears.card.Card>,
+    /// Why it is not on the card, "" when it is.
+    pub away: str,
     pub d: u64,
 }
 
@@ -64,7 +66,8 @@ struct Attention {
 }
 
 /// Frames told apart by turning each one by its place (Cohere's), rather than by how far they are.
-struct Turned { norm: Norm, qkv: ears.linear.Linear, q: Norm, k: Norm, out: ears.linear.Linear, heads: u64 }
+/// `sized`: how the rows looked for and those looked at are brought to size 1, when they are.
+pub struct Turned { pub norm: Norm, pub qkv: ears.linear.Linear, pub sized: Vec<(Norm, Norm)>, pub out: ears.linear.Linear, pub heads: u64 }
 
 struct Conv {
     norm: Norm,
@@ -180,7 +183,7 @@ pub fn gated(z: [f32], n: u64) -> Vec<f32> {
 }
 
 /// `by`: the turns of the t places.
-fn Turned.add_to(s: Turned, mut x: [f32], t: u64, d: u64, by: [f32]) needs { std.tasks.Tasks } {
+pub fn Turned.add_to(s: Turned, mut x: [f32], t: u64, d: u64, by: [f32]) needs { std.tasks.Tasks } {
     let h = s.heads
     let e = d / h
     let y = Vec.filled<f32>(t * 3 * d, 0.0)
@@ -192,8 +195,10 @@ fn Turned.add_to(s: Turned, mut x: [f32], t: u64, d: u64, by: [f32]) needs { std
         s.norm.run(mut a)
         s.qkv.run(a, r, mut o)
         for i in 0..r {
-            s.q.run(mut o[3 * i * d..(3 * i + 1) * d])
-            s.k.run(mut o[(3 * i + 1) * d..(3 * i + 2) * d])
+            for z in s.sized {
+                z.0.run(mut o[3 * i * d..(3 * i + 1) * d])
+                z.1.run(mut o[(3 * i + 1) * d..(3 * i + 2) * d])
+            }
             let at = by[(c * b + i) * e..(c * b + i + 1) * e]
             for k in 0..2 * h { turn(mut o[3 * i * d + k * e..3 * i * d + (k + 1) * e], at) }
         }
@@ -417,22 +422,24 @@ fn Ear.sounds(m: Ear, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     out
 }
 
+fn Ear.frame(m: Ear, x: [f32], i: u64, mut out: [f32]) { frame(m.window, m.turn, m.bands, x, i, mut out) }
+
 /// Frame `i`, centred on sample 160 i, zeros past the ends.
-fn Ear.frame(m: Ear, x: [f32], i: u64, mut out: [f32]) {
+pub fn frame(window: [f32], turn: [f32], bands: [Band], x: [f32], i: u64, mut out: [f32]) {
     let re: [f32; 512] = [0.0f32; 512]
     let im: [f32; 512] = [0.0f32; 512]
-    let side = m.window.len() / 2
-    for j in 0..m.window.len() {
+    let side = window.len() / 2
+    for j in 0..window.len() {
         let at = i * HOP + j
         if at < side || at - side >= x.len() { continue }
         let p = at - side
-        re[FFT / 2 - side + j] = (x[p] - if p > 0 { 0.97 * x[p - 1] } else { 0.0 }) * m.window[j]
+        re[FFT / 2 - side + j] = (x[p] - if p > 0 { 0.97 * x[p - 1] } else { 0.0 }) * window[j]
     }
-    ears.fbank.fft(m.turn, mut re, mut im)
+    ears.fbank.fft(turn, mut re, mut im)
     for k in 0..FFT / 2 + 1 { re[k] = re[k] * re[k] + im[k] * im[k] }
-    for b in 0..m.bands.len() {
+    for b in 0..bands.len() {
         let e: f32 = 0.0
-        for q in 0..m.bands[b].w.len() { e += m.bands[b].w[q] * re[m.bands[b].first + q] }
+        for q in 0..bands[b].w.len() { e += bands[b].w[q] * re[bands[b].first + q] }
         out[b] = ears.num.log(e + 0.000000059604645)
     }
 }
@@ -441,8 +448,8 @@ fn Ear.frame(m: Ear, x: [f32], i: u64, mut out: [f32]) {
 pub fn Ear.hear(m: Ear, sound: [f32]) -> (Vec<f32>, u64) needs { ears.card.Cards, std.tasks.Tasks } {
     let d = m.d
     let bands = m.sounds(sound)
-    if m.card is .Some(c) {
-        if ears.card.Cards.run(c, bands, sound.len() / HOP) is .Some(rows) { return (rows, rows.len() / d) }
+    if m.card.len() > 0 {
+        if ears.card.Cards.run(m.card[0], bands, sound.len() / HOP) is .Some(rows) { return (rows, rows.len() / d) }
         return (Vec.new(), 0)
     }
     let x = m.sub[0].run(bands, sound.len() / HOP, m.bands.len())
@@ -583,7 +590,7 @@ fn Layer.load(g: ears.gguf.Gguf, b: [u8], s: str, l: u64, d: u64) -> Layer fails
     let out = g.linear(b, "$k.attn.linear_out", d, d)?
     if g.has("$k.attn.q_norm.weight") {
         let e = d / heads
-        turned.push(Turned { norm, qkv, q: Norm.load(g, b, "$k.attn.q_norm", e)?, k: Norm.load(g, b, "$k.attn.k_norm", e)?, out, heads })
+        turned.push(Turned { norm, qkv, sized: [(Norm.load(g, b, "$k.attn.q_norm", e)?, Norm.load(g, b, "$k.attn.k_norm", e)?)], out, heads })
     } else {
         attn.push(Attention {
             norm,
@@ -620,10 +627,9 @@ pub fn Ear.load(g: ears.gguf.Gguf, b: [u8], s: str) -> Ear needs { ears.card.Car
     let d = g.setting("$s.d_model", 32, 4096)?
     if d % 32 != 0 { fail ears.tensors.shape() }
     let bins = g.setting("stt.frontend.num_mels", 8, 512)?
-    if g.path != "" && g.word("$s.norm", "") != "rms_norm" {
-        let card = ears.card.Cards.load(g, b, s)
-        if card is .Some(_) { return Ear { window: window(), turn: ears.fbank.turns(), bands: bands_of(bins, FFT), grow: 1.0, sub: [], layers: [], card, d } }
-    }
+    let place = ears.card.Cards.load(g, b, s)
+    let card = std.mem.take(mut place.card)
+    if card.len() > 0 { return Ear { window: window(), turn: ears.fbank.turns(), bands: bands_of(bins, FFT), grow: 1.0, sub: [], layers: [], card, away: "", d } }
     let which: Vec<u64> = []
     for l in 0..g.setting("$s.n_layers", 1, 128)? { which.push(l) }
     let read = std.tasks.par_map_dynamic(which, 1) { l => found(g, b, s, l, d) }
@@ -649,7 +655,8 @@ pub fn Ear.load(g: ears.gguf.Gguf, b: [u8], s: str) -> Ear needs { ears.card.Car
         grow: if g.number("$s.xscaling", 0.0) > 0.0 { d.to_f32().sqrt() } else { 1.0 },
         sub: [Sub { ch, bent: g.word("$s.subsampling_act", "relu") == "silu", first: g.linear(b, "$e.conv.0", ch, 9)?, deep, out: g.linear(b, "$e.out", d, ch * (bins / DOWN))? }],
         layers,
-        card: .None,
+        card: Vec.new(),
+        away: place.wrong,
         d,
     }
 }
@@ -680,7 +687,7 @@ pub fn bands_of(n: u64, fft: u64) -> Vec<Band> {
     out
 }
 
-fn window() -> Vec<f32> {
+pub fn window() -> Vec<f32> {
     let out: Vec<f32> = []
     for i in 0u64..400 { out.push((0.5 - 0.5 * (2.0 * std.f64.PI * i.to_f64() / 399.0).cos()).to_f32()) }
     out

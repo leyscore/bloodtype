@@ -4,6 +4,7 @@ namespace dictation.app
 const HELP: str = "bloodtype                              opens the app; --quiet leaves its window closed
 bloodtype history [--json] [WORDS]     the dictations that hold these words
 bloodtype transcribe FILE... [options]
+bloodtype learn                        learns from a message on its input, for the hooks of coding agents
 
 Writes the words of each file. Nothing leaves this computer.
 WAV files are read directly. MP3, M4A, FLAC, OGG and videos need ffmpeg (a Mac does without for most of them).
@@ -11,15 +12,19 @@ WAV files are read directly. MP3, M4A, FLAC, OGG and videos need ffmpeg (a Mac d
   --language CODE  fr, en, es... Without it, the language is recognised.
   --download       fetch the language's pack when it is not here yet
   --model NAME     the model that hears, tinyasr or one of --models; without it, the one of the app
+  --speakers       each line begins with who speaks: Speaker 1, Speaker 2... (107 MB more, once)
   --as-heard       no correction: neither your words nor hesitations
   --json           one line of JSON for each file, with the language and the times
   --languages      the languages, and those that are here
   --models         the models, their weight, and those that are here"
 
 @derive(std.Json)
-struct Written { file: str, language: str, text: str, audio_ms: u64, load_ms: u64, language_ms: u64, words_ms: u64 }
+struct Written { file: str, language: str, text: str, audio_ms: u64, load_ms: u64, language_ms: u64, words_ms: u64, speakers_ms: u64, lines: Vec<Part> }
+/// What one person says before another goes on; the times are seconds.
+@derive(std.Json)
+struct Part { speaker: u64, from: f64, to: f64, text: str }
 
-struct Wish { files: Vec<str> = [], language: str = "", download: bool = false, as_heard: bool = false, json: bool = false, list: bool = false, model: Option<str> = .None, models: bool = false }
+struct Wish { files: Vec<str> = [], language: str = "", download: bool = false, as_heard: bool = false, json: bool = false, list: bool = false, model: Option<str> = .None, models: bool = false, speakers: bool = false }
 
 fn wish(args: [str]) -> Option<Wish> {
     let w = Wish {}
@@ -30,6 +35,7 @@ fn wish(args: [str]) -> Option<Wish> {
             "--model" => { i += 1; if i >= args.len() { return .None }; w.model = .Some(args[i].clone()) }
             "--models" => w.models = true
             "--download" => w.download = true
+            "--speakers" => w.speakers = true
             "--as-heard" => w.as_heard = true
             "--json" => w.json = true
             "--languages" => w.list = true
@@ -59,6 +65,32 @@ pub fn history(args: [str]) -> u8 needs { dictation.reach.Native, std.sys.Env, s
     for s in found(words) { out.push(if json { std.json.encode(s) } else { "${when(s.at)}\t${s.app}\t${s.text}" }); out.push("\n") }
     if out.len() == 0 { return 1 }
     std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { _ => {} }
+    0
+}
+
+/// What a coding agent gives to its hook when a message is sent.
+@derive(std.Json)
+struct Sent { prompt: str = "", user_prompt: str = "" }
+/// How long ago a dictation may be for a message to be made of it, in seconds.
+const SENT_WITHIN: i64 = 900
+
+/// `bloodtype learn`: compares the message on the input, plain or in the JSON of a hook, with what was just dictated. It never
+/// writes a word nor fails: what a hook writes would go to the agent, and a hook that fails would stop the message.
+pub fn learn_sent() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let all = std.bytes.Bytes.new()
+    loop { let n = std.sys.Stdio.read_in(mut all) catch { _ => 0 }; if n == 0 || all.len() > 1 << 20 { break } }
+    let text = std.text.from_utf8_lossy(all.view_of())
+    let sent = std.json.decode<Sent>(text) catch { _ => Sent { prompt: if text.trim().starts_with("{") { "" } else { text.clone() } } }
+    let words = if sent.prompt.len() > 0 { sent.prompt.clone() } else { sent.user_prompt.clone() }
+    if words.trim().len() == 0 { return 0 }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    let n = 0
+    // From the first one to the last: what was put right last counts.
+    let near: Vec<Said> = []
+    for d in diary() { if now - d.at > SENT_WITHIN || near.len() == 20 { break }; near.push(d.clone()) }
+    near.reverse()
+    for d in near { n += learn(d.text, words, d.at).len() }
+    if n > 0 { note_down("learned from a message, $n") }
     0
 }
 
@@ -107,7 +139,7 @@ fn written(path: str, w: Wish, c: Choices) -> std.Result<Written, str> needs { s
         Unheard.NoReader => return .Err("this kind of file needs ffmpeg, which is not here; a WAV file needs nothing")
         Unheard.Broken => return .Err("no sound could be read in this file")
     }
-    let out = Written { file: path.clone(), language: w.language.clone(), text: "", audio_ms: x.len() * 1000 / RATE, load_ms: 0, language_ms: 0, words_ms: 0 }
+    let out = Written { file: path.clone(), language: w.language.clone(), text: "", audio_ms: x.len() * 1000 / RATE, load_ms: 0, language_ms: 0, words_ms: 0, speakers_ms: 0, lines: [] }
     let dir = models_folder()
     if !brought("", w) { return .Err("the files every language needs are not here; add --download (6 MB)") }
     let t = std.perf.now_ns()
@@ -116,11 +148,23 @@ fn written(path: str, w: Wish, c: Choices) -> std.Result<Written, str> needs { s
         out.language = match guesser.language(x[..std.num.min(x.len(), ENOUGH)]) { .Some(l) => l.0, .None => return .Err("nobody was heard speaking; --language says which language it is") }
         out.language_ms = since(t)
     }
+    // Who speaks when, before the words.
+    let who: Vec<f32> = []
+    if w.speakers {
+        if !who_here(dir) && !(w.download && followed(fetch_files([who_pack()]))) { return .Err("the model that tells people apart is not here; add --download (107 MB)") }
+        t = std.perf.now_ns()
+        let m = try { ears.who.open("$dir/${who_pack().name}")? } catch { _ => return .Err("the model that tells people apart cannot be read") }
+        let room = ears.who.Room.new()
+        m.hear(mut room, x, true)
+        who = move room.chances
+        out.speakers_ms = since(t)
+    }
     // Another model than TinyASR, when it was chosen and writes this language.
     let other = by_name(w.model ?? c.model, dir)
     if other is .Some(m) {
         if m.hears(out.language) && !m.here(dir) && w.model is .Some(_) && !(w.download && followed(fetch_model(m.id))) { return .Err("the model \"${m.id}\" is not here; add --download (${m.weight()} MB)") }
         if m.hears(out.language) && m.here(dir) {
+            if w.speakers { return by_speaker(m.at(dir), out.language.clone(), x, who, c, dir, move out) }
             t = std.perf.now_ns()
             let l = try { ears.large.open(m.at(dir), ears.voice.read(kept_at(dir, VAD))?)? } catch { _ => return .Err("the model \"${m.id}\" cannot be read") }
             out.load_ms = since(t)
@@ -128,20 +172,42 @@ fn written(path: str, w: Wish, c: Choices) -> std.Result<Written, str> needs { s
             if m.told { l.language = out.language.clone() }
             let heard = l.words(x)
             out.words_ms = since(t)
-            out.text = c.manner_in("").write(heard, out.language, c.mends)
+            out.text = c.manner_in("").write(heard, out.language, lessons().with(c.mends))
             return .Ok(out)
         }
     }
     if tongue_of(out.language) is .None { return .Err("the language spoken, \"${out.language}\", has no pack") }
     if !brought(out.language, w) { return .Err("the pack of \"${out.language}\" is not here; add --download (${weight(out.language)} MB)") }
+    if w.speakers { return by_speaker(kept_at(dir, pack_for(out.language, there()) ?? ""), out.language.clone(), x, who, c, dir, move out) }
+    t = std.perf.now_ns()
     let m = try { ears.voice.models(kept_at(dir, pack_for(out.language, there()) ?? ""), ears.voice.read(kept_at(dir, VAD))?)? } catch { _ => return .Err("the pack of \"${out.language}\" cannot be read") }
     let l = ears.voice.language_of(m, out.language) ?? return .Err("this pack does not know \"${out.language}\"")
-    out.load_ms = since(t) - out.language_ms
+    out.load_ms = since(t)
     t = std.perf.now_ns()
     // English gains from four readings kept at a time; the others are as good with one.
     let heard = ears.whole.words(m, x, l, if out.language == "en" { 4 } else { 1 })
     out.words_ms = since(t)
-    out.text = c.manner_in("").write(heard, out.language, c.mends)
+    out.text = c.manner_in("").write(heard, out.language, lessons().with(c.mends))
+    .Ok(out)
+}
+
+/// The words of each person, a line each time another one speaks. `who`: what `ears.who` found; `told`: the language, for the models
+/// that can be told.
+fn by_speaker(file: str, told: str, x: [f32], who: [f32], c: Choices, dir: str, move out: Written) -> std.Result<Written, str> needs { std.sys.Env, std.sys.Fs, ears.card.Cards, std.tasks.Tasks } {
+    let t = std.perf.now_ns()
+    let m = try { ears.any.open(file, ears.voice.read(kept_at(dir, VAD))?)? } catch { _ => return .Err("the model that writes cannot be read") }
+    out.load_ms = since(t)
+    t = std.perf.now_ns()
+    let lines = m.lines(x, told, who) catch { e => return .Err(e.why.clone()) }
+    out.words_ms = since(t)
+    let mends = lessons().with(c.mends)
+    for l in lines {
+        let text = c.manner_in("").write(l.words, out.language, mends)
+        if text.trim().len() == 0 { continue }
+        if out.text.len() > 0 { out.text.push("\n") }
+        out.text.push("Speaker ${l.who}: $text")
+        out.lines.push(Part { speaker: l.who, from: l.from, to: l.to, text })
+    }
     .Ok(out)
 }
 
@@ -169,6 +235,6 @@ fn followed(move f: Option<Fetch>) -> bool needs { std.sys.Fs, std.sys.Process, 
 
 test "a command is understood, or not at all" {
     assert wish([]) is .None && wish(["--what", "a.wav"]) is .None && wish(["a.wav", "--language"]) is .None
-    let w = wish(["a.wav", "--language", "fr", "--json", "--", "--b.wav"]) ?? Wish {}
-    assert w.files == ["a.wav", "--b.wav"] && w.language == "fr" && w.json && !w.download
+    let w = wish(["a.wav", "--language", "fr", "--json", "--speakers", "--", "--b.wav"]) ?? Wish {}
+    assert w.files == ["a.wav", "--b.wav"] && w.language == "fr" && w.json && w.speakers && !w.download
 }

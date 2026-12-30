@@ -82,6 +82,12 @@ pub struct Model {
 
 /// Most tokens on one frame.
 const MOST: u64 = 3
+/// A text this much less likely than the best one (a factor e^FAR) is given up: it never came back.
+const FAR: f32 = 8.0
+/// Above this (99.9 %), a text writes nothing at a frame.
+const NOTHING: f32 = -0.001
+/// Frames ahead of one where a text can already be.
+const LONGEST: u64 = 16
 /// Most tokens in a row that last nothing, before the search moves on.
 const MOST_STILL: u64 = 5
 
@@ -376,6 +382,26 @@ fn keep(mut best: Vec<Choice>, c: Choice, most: u64) {
     best[i] = c
 }
 
+/// Where an output says that nothing is written.
+fn best_blank(ids: [u32]) -> u64 {
+    for k in 0..ids.len() { if ids[k] == 0 { return k } }
+    0
+}
+
+/// `keep` for all the outputs of a hypothesis, eight at a time as long as none of them is good enough.
+fn choose(mut best: Vec<Choice>, logit: [f32], sum: f32, logp: f32, hyp: u64, most: u64) {
+    let k: u64 = 0
+    while k < logit.len() {
+        let end = std.num.min(k + 32, logit.len())
+        if best.len() == most && !(logp + ears.num.largest(logit[k..end]) - sum > best[most - 1].score) {
+            k = end
+            continue
+        }
+        for j in k..end { keep(mut best, Choice { score: logp + logit[j] - sum, hyp, k: j, lp: logit[j] - sum }, most) }
+        k = end
+    }
+}
+
 /// Keeps the `beam` best texts at every frame, one more token at most each time.
 fn Model.beam_frames(m: Model, enc: [f32], t: u64, lang: u64, beam: u64) -> Vec<Token> needs { std.tasks.Tasks } {
     let ep = m.j_enc.apply(enc, t)
@@ -383,18 +409,28 @@ fn Model.beam_frames(m: Model, enc: [f32], t: u64, lang: u64, beam: u64) -> Vec<
     let hyps = Vec.new<Hyp>()
     hyps.push(Hyp { mem: m.memory(lang), logp: 0.0, toks: Vec.new(), waits: false })
     let seen = Seen { ids: Vec.new(), rows: Vec.new() }
+    let blank = best_blank(m.outs[lang].ids)
     for i in 0..t {
         let nh = hyps.len()
         let lg = m.outs[lang].l.here(joint(ep[i * jd..(i + 1) * jd], hyps), nh)
         let vn = lg.len() / nh
-        let best = Vec.new<Choice>()
+        let sums: Vec<f32> = []
+        // whether no text has anything to add here. The likeliest one does not speak for the others: it can be
+        // the one that missed the voice.
+        let still = true
         for hi in 0..nh {
             let logit = lg[hi * vn..(hi + 1) * vn]
-            let lse = ears.num.log_sum_exp(logit, ears.num.largest(logit))
-            for k in 0..vn { keep(mut best, Choice { score: hyps[hi].logp + logit[k] - lse, hyp: hi, k, lp: logit[k] - lse }, beam) }
+            sums.push(ears.num.log_sum_exp(logit, ears.num.largest(logit)))
+            still = still && logit[blank] - sums[hi] > NOTHING
         }
+        if still {
+            for hi in 0..nh { hyps[hi].logp += lg[hi * vn + blank] - sums[hi] }
+            continue
+        }
+        let best = Vec.new<Choice>()
+        for hi in 0..nh { choose(mut best, lg[hi * vn..(hi + 1) * vn], sums[hi], hyps[hi].logp, hi, beam) }
         let next = Vec.new<Hyp>()
-        for c in best { put(mut next, hyps[c.hyp].with(c, m.outs[lang].ids[c.k], i)) }
+        for c in best { if c.score >= best[0].score - FAR { put(mut next, hyps[c.hyp].with(c, m.outs[lang].ids[c.k], i)) } }
         m.advance_all(mut next, mut seen)
         hyps = next
     }
@@ -426,6 +462,8 @@ fn Model.beam_spans(m: Model, dur: ears.linear.Linear, enc: [f32], t: u64, lang:
     let at = Vec.new<Vec<Hyp>>()
     for _ in 0..t { at.push(Vec.new<Hyp>()) }
     let done = Vec.new<Hyp>()
+    // the best text that waits at each frame
+    let tops = Vec.filled<f32>(t, -std.f32.MAX)
     at[0].push(Hyp { mem: m.memory(lang), logp: 0.0, toks: Vec.new(), waits: false })
     for i in 0..t {
         let cur = std.mem.take(mut at[i])
@@ -433,6 +471,11 @@ fn Model.beam_spans(m: Model, dur: ears.linear.Linear, enc: [f32], t: u64, lang:
             if cur.len() == 0 { break }
             cur.sort_by({ a, b => if a.logp > b.logp { .Less } else if a.logp < b.logp { .Greater } else { .Equal } })
             if cur.len() > beam { cur.truncate(beam) }
+            // a text only gets less likely as it goes on: one behind those already further does not catch up
+            let ahead = cur[0].logp
+            for j in i + 1..std.num.min(i + LONGEST, t) { ahead = ahead.max(tops[j]) }
+            while cur.len() > 0 && cur[cur.len() - 1].logp < ahead - FAR { cur.truncate(cur.len() - 1) }
+            if cur.len() == 0 { break }
             m.advance_all(mut cur, mut seen)
             let stay = Vec.new<Hyp>()
             let nh = cur.len()
@@ -442,10 +485,10 @@ fn Model.beam_spans(m: Model, dur: ears.linear.Linear, enc: [f32], t: u64, lang:
             let vn = lg.len() / nh
             let dn = ld.len() / nh
             for hi in 0..nh {
-                let lt = log_shares(lg[hi * vn..(hi + 1) * vn])
+                let logit = lg[hi * vn..(hi + 1) * vn]
                 let ls = log_shares(ld[hi * dn..(hi + 1) * dn])
                 let top = Vec.new<Choice>()
-                for k in 0..vn { keep(mut top, Choice { score: lt[k], hyp: hi, k, lp: lt[k] }, beam) }
+                choose(mut top, logit, ears.num.log_sum_exp(logit, ears.num.largest(logit)), 0.0, hi, beam)
                 // every length for each of the best tokens; `hyp` holds the length here
                 let best = Vec.new<Choice>()
                 for c in top {
@@ -461,6 +504,7 @@ fn Model.beam_spans(m: Model, dur: ears.linear.Linear, enc: [f32], t: u64, lang:
                     } else if i + c.hyp >= t {
                         put(mut done, h)
                     } else {
+                        tops[i + c.hyp] = tops[i + c.hyp].max(h.logp)
                         put(mut at[i + c.hyp], h)
                     }
                 }
@@ -504,6 +548,11 @@ pub fn add_to_rows(mut x: [f32], v: [f32]) {
 /// What is said in a piece of sound. `beam` 1: the greedy search.
 pub fn Model.full(m: Model, audio: [f32], lang: u64, beam: u64) -> Vec<Token> needs { std.tasks.Tasks } {
     let .Some((enc, te)) = m.encode(audio, lang) else { return Vec.new() }
+    m.written(enc, te, lang, beam)
+}
+
+/// The same from the encoder's rows.
+pub fn Model.written(m: Model, enc: [f32], te: u64, lang: u64, beam: u64) -> Vec<Token> needs { std.tasks.Tasks } {
     if beam > 1 {
         if m.dur is .Some(d) { return m.beam_spans(d, enc, te, lang, beam) }
         return m.beam_frames(enc, te, lang, beam)
@@ -512,24 +561,28 @@ pub fn Model.full(m: Model, audio: [f32], lang: u64, beam: u64) -> Vec<Token> ne
     m.greedy(enc, te, lang, mut mem, 0)
 }
 
-/// In the best of several languages: the tokens, and the language when there are some.
-pub fn Model.full_among(m: Model, audio: [f32], langs: [u64], beam: u64) -> (Vec<Token>, Option<u64>) needs { std.tasks.Tasks } {
-    if langs.len() == 1 { return (m.full(audio, langs[0], beam), .Some(langs[0])) }
-    let toks = Vec.new<Token>()
-    let lang: Option<u64> = .None
+/// What was heard in a piece of sound: the encoder's rows, how many, what they say, and in which language
+/// when they say something.
+@derive(std.Default)
+pub struct Heard { pub rows: Vec<f32> = Vec.new(), pub n: u64 = 0, pub tokens: Vec<Token> = Vec.new(), pub lang: Option<u64> = .None }
+
+/// In the best of several languages.
+pub fn Model.full_among(m: Model, audio: [f32], langs: [u64], beam: u64) -> Heard needs { std.tasks.Tasks } {
+    let best = Heard {}
+    if langs.len() == 1 { best.lang = .Some(langs[0]) }
     let score: f32 = -2000000000.0
     for l in langs {
-        let t = m.full(audio, l, beam)
+        let .Some((rows, n)) = m.encode(audio, l) else { continue }
+        let t = m.written(rows, n, l, beam)
         let s: f32 = 0.0
         for k in t { s += k.logp }
         s = if t.len() == 0 { -1000000000.0 } else { s / t.len().to_f32() }
         if s > score {
             score = s
-            lang = if t.len() == 0 { .None } else { .Some(l) }
-            toks = t
+            best = Heard { rows, n, lang: if t.len() == 0 && langs.len() > 1 { .None } else { .Some(l) }, tokens: t }
         }
     }
-    (toks, lang)
+    best
 }
 
 // ---- has the speaker finished?
@@ -538,12 +591,18 @@ pub fn Model.has_head(m: Model) -> bool { m.head is .Some(_) }
 
 /// How likely it is that the speaker has finished; None without the head or without sound.
 pub fn Model.finished(m: Model, audio: [f32], lang: u64) -> Option<f32> needs { std.tasks.Tasks } {
-    let .Some(h) = m.head else { return .None }
+    if m.head is .None { return .None }
     let .Some((enc, te)) = m.encode(audio, lang) else { return .None }
-    if te == 0 { return .None }
-    let d = enc.len() / te
     let mem = m.memory(lang)
     let toks = m.greedy(enc, te, lang, mut mem, 0)
+    m.finished_after(enc, te, toks)
+}
+
+/// The same from the encoder's `te` rows and the text they gave: nothing is heard twice.
+pub fn Model.finished_after(m: Model, enc: [f32], te: u64, toks: [Token]) -> Option<f32> {
+    let .Some(h) = m.head else { return .None }
+    if te == 0 { return .None }
+    let d = enc.len() / te
     let ctx = Vec.filled<u32>(m.context, 0)
     let y: Vec<f32> = Vec.new()
     for t in toks { if t.id != ears.text.END { ctx.push(t.id) } }

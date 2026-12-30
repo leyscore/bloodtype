@@ -6,7 +6,7 @@ const MOVES: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8]
 
 /// Four bits a sample back to sixteen, `loud` times as strong.
 fn unpacked(text: str, loud: f32) -> Vec<i16> {
-    let b = std.enc.base64_decode_vec(text, .Standard) catch { _ => [] }
+    let b = unzipped(text)
     let out: Vec<i16> = Vec.with_capacity(b.len() * 2)
     let (at, i) = (0i32, 0i32)
     for two_ in b {
@@ -39,6 +39,31 @@ fn Win.tap(mut s: Win) needs { dictation.sound.Native } {
 }
 /// A part of the opening.
 fn Win.cue(s: Win, part_: u64) needs { dictation.sound.Native } { if s.c.sounds { dictation.sound.play(unpacked(FILM_SOUNDS[part_], 1.0)) } }
+
+/// How long the drop lasts: the music is lowered after it, or it would be lowered with it.
+const DROP_NS: u64 = 130000000
+/// The microphone listens: a drop that falls in water, the only sound that is computed. The microphone hears it too, so it is
+/// short, and under the band where words are told from noise (1,000 Hz).
+fn drop() -> Vec<i16> {
+    let n: u64 = 5733
+    let out: Vec<i16> = Vec.with_capacity(n)
+    let turn: f32 = 0.0
+    for i in 0..n {
+        let t = i.to_f32() / 44100.0
+        // A bubble of air that closes: its note rises as it dies.
+        turn += (430.0 + 390.0 * (1.0 - std.f32.exp(0.0 - t / 0.030))) / 44100.0
+        let loud = 0.42 * (1.0 - std.f32.exp(0.0 - t / 0.0015)) * std.f32.exp(0.0 - t / 0.022) * std.f32.min((n - i).to_f32() / 600.0, 1.0)
+        out.push((std.f32.sin(std.f32.fract(turn) * 6.2831855) * loud * 32767.0).to_i16())
+    }
+    out
+}
+
+test "the drop begins and ends in silence, and is soft" {
+    let a = drop()
+    let top: i16 = 0
+    for x in a { if x > top { top = x } }
+    assert a.len() * 1000000000 / 44100 <= DROP_NS && a[0] < 700 && a[a.len() - 1] < 20 && top > 6000 && top < 14000
+}
 
 test "a recording comes back whole" {
     let a = unpacked(KEY_SOUNDS[0], 1.0)

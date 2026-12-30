@@ -1,0 +1,7 @@
+/// `dictation.lag`: how long words take to be shown while somebody speaks, and how many change meanwhile.
+Package {
+    name: "dictation.tools.lag"
+    entry: "dictation.tools.lag.main"
+    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
+    deps: [Dep { name: "ears", caps: [.Fs, .Clock, .Scheduler], allow_ffi: true }]
+}

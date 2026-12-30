@@ -39,7 +39,7 @@ const MOST: u64 = 1 << 32
 pub fn shape() -> Wrong { Wrong { why: SHAPE } }
 
 pub struct Reader {
-    at: u64
+    pub at: u64
 }
 
 /// Where the next `n` bytes start, once checked.

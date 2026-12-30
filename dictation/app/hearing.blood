@@ -4,7 +4,7 @@ namespace dictation.app
 
 pub enum Ask {
     /// Somebody speaks: in which language, by which microphone, with which files.
-    Begin { language: str, model: str, microphone: str, have: Vec<str>, shows: bool, hush: bool }
+    Begin { language: str, model: str, microphone: str, have: Vec<str>, shows: bool, drop: bool, hush: bool, people: bool }
     End
     /// Forget it.
     Drop
@@ -16,8 +16,8 @@ pub enum Ask {
 }
 
 pub enum Told {
-    /// All the words that can be shown.
-    Words(str)
+    /// All the words that can be shown: the sure ones, then what follows them and may still change.
+    Words(str, str)
     /// How loud it is, from 0 to 1, twenty times a second.
     Level(f32)
     /// The language that is spoken, as soon as it is known.
@@ -81,18 +81,18 @@ fn live(move i: Inside) needs { std.sys.Process, std.sys.Clock, std.os.Libc, dic
             .Err(_) => break
         }
         match move a {
-            .Begin { language, model, microphone, have, shows, hush } => {
+            .Begin { language, model, microphone, have, shows, drop: drops, hush, people } => {
                 // The microphone first: what is said while the models are read is not lost.
                 if tape.open(microphone) is .Some(why) { let _ = told.send(.Trouble(match why { .NotAllowed => .NotAllowed, .JustAllowed => .JustAllowed, .NoMicrophone => .NoMicrophone })); continue }
-                if hush { dictation.sound.hush(true) }
+                if drops { dictation.sound.play(drop()) }
                 e.foreign = false
-                e.asks(.Begin, asked(language, model, have, shows))
-                let stays = e.listens(mut tape, asks, told)
+                e.asks(.Begin, asked(language, model, have, shows, people))
+                let stays = e.listens(mut tape, asks, told, drops, hush)
                 tape.close()
                 if hush { dictation.sound.hush(false) }
                 if !stays { break }
             }
-            .Again { language, model, have } => { e.foreign = false; e.asks(.Again, asked(language, model, have, true)) }
+            .Again { language, model, have } => { e.foreign = false; e.asks(.Again, asked(language, model, have, true, false)) }
             .Drop => e.says(.Drop, [])
             .Write(text, place) => { let _ = told.send(.Wrote(dictation.reach.write(text, place))) }
             .Leave => break
@@ -166,7 +166,7 @@ fn Engine.hears(mut e: Engine, told: std.sync.Sink<Told>, ns: u64) needs { std.s
         if e.owed != 1 { continue }
         let text = std.text.from_utf8_lossy(what)
         match kind {
-            .Words => { let _ = told.send(.Words(text)) }
+            .Words => { let (sure, more) = parted(text); let _ = told.send(.Words(sure, more)) }
             .Language => { let _ = told.send(.Language(text)) }
             .Foreign => { e.foreign = true; let _ = told.send(.Foreign(text)) }
             .NoPack => { let _ = told.send(.Trouble(.NoPack)) }
@@ -179,11 +179,17 @@ fn Engine.hears(mut e: Engine, told: std.sync.Sink<Told>, ns: u64) needs { std.s
     if gone && e.owed > 0 { e.rests(); let _ = told.send(.Done { words: "", language: "" }) }
 }
 
-/// While the keys are held. False: the app leaves.
-fn Engine.listens(mut e: Engine, mut tape: Tape, asks: std.sync.Receiver<Ask>, told: std.sync.Sink<Told>) -> bool needs { std.sys.Process, std.sys.Clock, dictation.reach.Native, dictation.sound.Native } {
+/// While the keys are held. `drops`: the drop is being heard; `hush`: the music is to be lowered, after it. False: the app leaves.
+fn Engine.listens(mut e: Engine, mut tape: Tape, asks: std.sync.Receiver<Ask>, told: std.sync.Sink<Told>, drops: bool, hush: bool) -> bool needs { std.sys.Process, std.sys.Clock, dictation.reach.Native, dictation.sound.Native } {
+    let lowers = hush
+    // The drop is no voice: a very low one would seem to be silence beside it.
+    let ours: u64 = if drops { 6400 } else { 0 }
     let ending = false
     let peak: f32 = 0.0
     let since = std.sys.Clock.now()
+    // The loudest of each of the last pieces of 20 ms, and how much came since the key went up.
+    let last: Vec<f32> = []
+    let after: u64 = 0
     loop {
         while asks.try_recv() is .Ok(a) {
             match move a {
@@ -193,15 +199,26 @@ fn Engine.listens(mut e: Engine, mut tape: Tape, asks: std.sync.Receiver<Ask>, t
                 _ => {}
             }
         }
-        // The last word is still in the air as the key goes up.
-        let x = tape.read(if ending { 3200 } else { 1600 }, 250)
+        if lowers && !ending && std.sys.Clock.now() - since >= (if drops { DROP_NS } else { 0 }) { dictation.sound.hush(true); lowers = false }
+        // The last word is still in the air as the key goes up, unless nobody spoke for a while.
+        let x = tape.read(if ending { 320 } else { 800 }, if ending { 50 } else { 250 })
+        if ending { after += std.num.max(x.len(), 320) }
         if x.len() > 0 {
-            for s in x { peak = std.f32.max(peak, std.f32.abs(s)) }
+            let at: u64 = 0
+            while at < x.len() {
+                let to = std.num.min(at + 320, x.len())
+                let loud: f32 = 0.0
+                for s in x[at..to] { loud = std.f32.max(loud, std.f32.abs(s)) }
+                if ours > 0 { ours = ours.saturating_sub(to - at) } else { peak = std.f32.max(peak, loud) }
+                last.push(loud)
+                at = to
+            }
+            if last.len() > QUIET { last.drop_front(last.len() - QUIET) }
             let from: u64 = 0
             while from < x.len() { let to = std.num.min(from + 800, x.len()); let _ = told.send(.Level(loudness(x[from..to]))); from = to }
             e.says(.Sound, bytes_of(x))
         }
-        if ending {
+        if ending && (after >= 3200 || is_quiet(last, peak)) {
             // The quietest room is louder than this in any microphone.
             if peak < 0.0008 && std.sys.Clock.now() - since > 700000000 { e.says(.Drop, []); let _ = told.send(.Trouble(.Silent)); return true }
             e.says(.End, [])
@@ -211,8 +228,30 @@ fn Engine.listens(mut e: Engine, mut tape: Tape, asks: std.sync.Receiver<Ask>, t
     }
 }
 
+/// Pieces of 20 ms without a word before the key went up, for the last one to have been heard whole: 0.2 s.
+const QUIET: u64 = 10
+/// Whether nobody spoke lately: all of it is 30 dB under the loudest of the voice.
+fn is_quiet(last: [f32], peak: f32) -> bool { last.len() >= QUIET && !last.any({ l => l > peak * 0.03 }) }
+test "the end is not waited for once it is quiet" {
+    let quiet: Vec<f32> = Vec.filled<f32>(QUIET, 0.004)
+    assert is_quiet(quiet, 0.5) && !is_quiet(quiet, 0.05) && !is_quiet(quiet[1..], 0.5)
+    quiet[QUIET - 1] = 0.2
+    assert !is_quiet(quiet, 0.5)
+}
+
 fn loudness(x: [f32]) -> f32 {
     let sum: f32 = 0.0
     for s in x { sum += s * s }
     if x.len() == 0 { 0.0 } else { std.f32.clamp(std.f32.sqrt(sum / x.len().to_f32()) * 9.0, 0.0, 1.0) }
+}
+
+/// The sure words, of which several people may have a line each, and on the last line those that may still change.
+fn parted(text: str) -> (str, str) {
+    let i = text.len()
+    while i > 0 { i -= 1; if text.byte(i) == 10 { return (text[..i].clone(), text[i + 1..].clone()) } }
+    (text.clone(), "")
+}
+test "sure words are told from those that may change" {
+    assert parted("Un deux\n trois") == ("Un deux", " trois") && parted("\nUn") == ("", "Un") && parted("Un\n") == ("Un", "")
+    assert parted("Speaker 1: Un\nSpeaker 2: Deux\n") == ("Speaker 1: Un\nSpeaker 2: Deux", "")
 }

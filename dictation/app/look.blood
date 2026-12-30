@@ -38,7 +38,8 @@ fn load_fonts(mut sh: ui.Window) needs { std.sys.Env, std.sys.Fs, ui.WindowHost 
     std.sys.Fs.make_dir_all(dir) catch { _ => return }
     for f in [(PLAIN, "onest", ONEST), (STRONG, "onest-medium", ONEST_MEDIUM), (TITLE, "onest-semibold", ONEST_SEMIBOLD)] {
         let file = "$dir/${f.1}.ttf"
-        let bytes = std.enc.base64_decode_vec(f.2, .Standard) catch { _ => return }
+        let bytes = unzipped(f.2)
+        if bytes.len() == 0 { return }
         let old = std.sys.Fs.read(file) catch { _ => [] }
         if old != bytes { std.sys.Fs.write_atomic(file, bytes) catch { _ => {} } }
         let _ = sh.font(OWN_FACE + f.0, file, 0)

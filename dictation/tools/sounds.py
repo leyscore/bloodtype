@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cuts the real recordings the app plays into app/sound_data.blood. Needs numpy and ffmpeg; the recordings are fetched into
 the folder given as argument (see app/sounds.NOTICE for where they come from and their licences)."""
-import base64, json, os, re, subprocess, sys, tarfile, urllib.request
+import base64, gzip, json, os, re, subprocess, sys, tarfile, urllib.request
 import numpy as np
 
 RATE = 44100
@@ -114,7 +114,7 @@ def packed(x):
         i = max(0, min(88, i + MOVES[n & 7]))
         out.append(n)
     if len(out) % 2: out.append(0)
-    return base64.b64encode(bytes(out[k] | out[k + 1] << 4 for k in range(0, len(out), 2))).decode()
+    return base64.b64encode(gzip.compress(bytes(out[k] | out[k + 1] << 4 for k in range(0, len(out), 2)), 9, mtime=0)).decode()
 
 def main():
     dir = sys.argv[1]
@@ -123,7 +123,7 @@ def main():
     film = cues(dir, cream)
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "sound_data.blood")
     with open(here, "w") as f:
-        f.write("/// Recordings, not synthesis: a mechanical keyboard, and liquids for the opening. IMA ADPCM, 44,100 a second, as base64;\n/// made by `tools/sounds.py`, credits in `sounds.NOTICE`.\nnamespace dictation.app\n\n")
+        f.write("/// Recordings, not synthesis: a mechanical keyboard, and liquids for the opening. IMA ADPCM, 44,100 a second, as gzip in base64;\n/// made by `tools/sounds.py`, credits in `sounds.NOTICE`.\nnamespace dictation.app\n\n")
         f.write("/// Five times down and once up, then a wide key down and up, then the space bar.\n")
         f.write("const KEY_SOUNDS: [str; %d] = [%s]\n" % (len(cream), ", ".join('"%s"' % packed(c * 0.72) for c in cream)))
         f.write("/// The opening: the drop, how it lands, the key that floods, the dive.\n")

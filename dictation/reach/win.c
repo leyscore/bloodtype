@@ -43,6 +43,8 @@ static struct {
     // The cursor of the app in front, on the screen.
     POINT aim;
     LONG aims;
+    // When the person typed last; 0: not yet.
+    volatile ULONGLONG typed;
     wchar_t lines[1024];
 } R = { .lock = SRWLOCK_INIT, .came = CONDITION_VARIABLE_INIT };
 
@@ -94,6 +96,7 @@ static void hush(void) { INPUT in[2] = { key(0xe8, 0, 0), key(0xe8, 0, KEYEVENTF
 
 // Windows drops a hook that is slow to answer: this one only notes. True: the apps are not told.
 static bool heard(uint32_t k, bool down) {
+    if (down && !ours(k)) R.typed = GetTickCount64();
     if (!k) { R.touched |= down; if (down && R.held) say(REACH_OTHER); return false; }
     bool again = down && R.down[k];
     R.down[k] = down;
@@ -638,6 +641,15 @@ static bool locked(HWND w) {
     return theirs > trust(GetCurrentProcess());
 }
 
+// The field of Notepad on Windows 11 loses most of what is typed in one go: it is given the words themselves. NULL: another field.
+static HWND given(HWND w) {
+    GUITHREADINFO g = { .cbSize = sizeof g };
+    wchar_t name[32];
+    if (!GetGUIThreadInfo(GetWindowThreadProcessId(w, NULL), &g) || !g.hwndFocus) return NULL;
+    if (!GetClassNameW(g.hwndFocus, name, 32) || wcscmp(name, L"RichEditD2DPT")) return NULL;
+    return GetWindowLongPtrW(g.hwndFocus, GWL_STYLE) & ES_READONLY ? NULL : g.hwndFocus;
+}
+
 int32_t dictation_reach_write(const uint8_t *text, uint64_t len, uint64_t front) {
     if (len == 0) return REACH_DONE;
     if (len > 1u << 20) return REACH_FAILED;
@@ -660,6 +672,18 @@ int32_t dictation_reach_write(const uint8_t *text, uint64_t len, uint64_t front)
     INPUT *in = malloc(((size_t)units * 4 + MODS) * sizeof *in);
     if (!u || !in) { free(u); free(in); return REACH_FAILED; }
     MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, u, units);
+    HWND field = given(w);
+    if (field) {
+        wchar_t *line = (wchar_t *)in;
+        DWORD_PTR unused;
+        memcpy(line, u, (size_t)units * sizeof *u);
+        line[units] = 0;
+        // As typed: it can be undone. One that does not answer may still write it later: it is not written twice.
+        LRESULT ok = SendMessageTimeoutW(field, EM_REPLACESEL, TRUE, (LPARAM)line, SMTO_ABORTIFHUNG, 2000, &unused);
+        free(u);
+        free(in);
+        return ok ? REACH_DONE : REACH_FAILED;
+    }
     UINT n = 0;
     for (int i = 0; i < MODS; i++) if (GetAsyncKeyState(mods[i]) & 0x8000) in[n++] = key((WORD)mods[i], 0, KEYEVENTF_KEYUP | (mods[i] == VK_RCONTROL || mods[i] == VK_RMENU || mods[i] == VK_LWIN || mods[i] == VK_RWIN ? KEYEVENTF_EXTENDEDKEY : 0));
     for (int i = 0; i < units; i++) {
@@ -686,4 +710,140 @@ void dictation_reach_give_back(void) {
     for (DWORD i = 0; i < n && i < 64; i++) HeapCompact(heaps[i], 0);
 }
 uint32_t dictation_reach_touched(void) { bool t = R.touched; R.touched = false; return t; }
+uint32_t dictation_reach_typed(void) { ULONGLONG at = R.typed, now = GetTickCount64(); return !at || now - at > UINT32_MAX ? UINT32_MAX : (uint32_t)(now - at); }
+
+// What was written, looked at again, by a thread that lives as long as it is. `turn`, `read` and `asked` are under the lock.
+#define FARTHEST 20000
+typedef struct { LONG turn; int len; wchar_t text[]; } Follow;
+static struct { LONG turn; bool asked, fresh; char *read; int size; HANDLE wake; } F;
+static bool same_text(const wchar_t *a, const wchar_t *b, int n) {
+    for (int i = 0; i < n; i++) {
+        wchar_t x = a[i], y = b[i];
+        // Editors change some marks by themselves.
+        if (x == 0xa0 || x == 0x202f) x = L' '; if (y == 0xa0 || y == 0x202f) y = L' ';
+        if (x == 0x2019) x = L'\''; if (y == 0x2019) y = L'\'';
+        if (x != y) return false;
+    }
+    return true;
+}
+// The place of `f` in the field that is written in: how many letters are before it, and after it.
+static IUIAutomationTextPattern *found(IUIAutomation *u, const Follow *f, int *from, int *rest) {
+    static const IID text1 = { 0x32eba289, 0x3583, 0x42c9, { 0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a } };
+    IUIAutomationElement *e = NULL;
+    IUIAutomationTextPattern *t = NULL;
+    IUIAutomationTextRangeArray *all = NULL;
+    IUIAutomationTextRange *r = NULL, *q = NULL;
+    BSTR s = NULL;
+    BOOL secret = TRUE;
+    bool ok = false;
+    int n = 0, m = 0;
+    if (IUIAutomation_GetFocusedElement(u, &e) == S_OK && e && IUIAutomationElement_get_CurrentIsPassword(e, &secret) == S_OK && !secret
+        && IUIAutomationElement_GetCurrentPatternAs(e, 10014, &text1, (void **)&t) == S_OK && t
+        && IUIAutomationTextPattern_GetSelection(t, &all) == S_OK && all && IUIAutomationTextRangeArray_get_Length(all, &n) == S_OK && n == 1
+        && IUIAutomationTextRangeArray_GetElement(all, 0, &r) == S_OK && r
+        && IUIAutomationTextRange_CompareEndpoints(r, TextPatternRangeEndpoint_Start, r, TextPatternRangeEndpoint_End, &n) == S_OK && n == 0
+        && IUIAutomationTextRange_Clone(r, &q) == S_OK && q
+        && IUIAutomationTextRange_MoveEndpointByUnit(q, TextPatternRangeEndpoint_End, TextUnit_Character, FARTHEST, rest) == S_OK && *rest < FARTHEST
+        && IUIAutomationTextRange_MoveEndpointByUnit(r, TextPatternRangeEndpoint_Start, TextUnit_Character, -f->len, &m) == S_OK && m == -f->len
+        && IUIAutomationTextRange_GetText(r, f->len + 1, &s) == S_OK && s && (int)SysStringLen(s) == f->len && same_text(s, f->text, f->len)
+        && IUIAutomationTextRange_MoveEndpointByUnit(r, TextPatternRangeEndpoint_Start, TextUnit_Character, -FARTHEST, &m) == S_OK && m > -FARTHEST) {
+        *from = -m;
+        ok = true;
+    }
+    if (s) SysFreeString(s);
+    if (q) IUIAutomationTextRange_Release(q);
+    if (r) IUIAutomationTextRange_Release(r);
+    if (all) IUIAutomationTextRangeArray_Release(all);
+    if (e) IUIAutomationElement_Release(e);
+    if (t && !ok) { IUIAutomationTextPattern_Release(t); t = NULL; }
+    return t;
+}
+static void read_again(IUIAutomationTextPattern *t, const Follow *f, int from, int rest) {
+    IUIAutomationTextRange *r = NULL;
+    BSTR s = NULL;
+    int m = 0, after = 0;
+    if (IUIAutomationTextPattern_get_DocumentRange(t, &r) == S_OK && r
+        && IUIAutomationTextRange_MoveEndpointByRange(r, TextPatternRangeEndpoint_End, r, TextPatternRangeEndpoint_Start) == S_OK
+        && (!from || (IUIAutomationTextRange_MoveEndpointByUnit(r, TextPatternRangeEndpoint_End, TextUnit_Character, from, &m) == S_OK && m == from))
+        && IUIAutomationTextRange_MoveEndpointByRange(r, TextPatternRangeEndpoint_Start, r, TextPatternRangeEndpoint_End) == S_OK
+        && IUIAutomationTextRange_MoveEndpointByUnit(r, TextPatternRangeEndpoint_End, TextUnit_Character, FARTHEST, &after) == S_OK) {
+        int many = after - rest;
+        if (many > f->len + 64) many = f->len + 64;
+        if (many <= 0 || (IUIAutomationTextRange_MoveEndpointByRange(r, TextPatternRangeEndpoint_End, r, TextPatternRangeEndpoint_Start) == S_OK
+            && IUIAutomationTextRange_MoveEndpointByUnit(r, TextPatternRangeEndpoint_End, TextUnit_Character, many, &m) == S_OK && IUIAutomationTextRange_GetText(r, many, &s) == S_OK && s)) {
+            int n = s ? (int)SysStringLen(s) : 0, size = n ? WideCharToMultiByte(CP_UTF8, 0, s, n, NULL, 0, NULL, NULL) : 0;
+            char *to = malloc((size_t)size + 1);
+            if (to && size) WideCharToMultiByte(CP_UTF8, 0, s, n, to, size, NULL, NULL);
+            AcquireSRWLockExclusive(&R.lock);
+            if (to && F.turn == f->turn) { char *old = F.read; F.read = to; F.size = size; F.fresh = true; to = old; }
+            ReleaseSRWLockExclusive(&R.lock);
+            free(to);
+        }
+    }
+    if (s) SysFreeString(s);
+    if (r) IUIAutomationTextRange_Release(r);
+}
+static DWORD WINAPI follow(void *what) {
+    static const CLSID maker = { 0xff48dba4, 0x60ef, 0x4201, { 0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e } };
+    static const IID automation = { 0x30cbe57d, 0xd9d0, 0x452a, { 0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee } };
+    Follow *f = what;
+    HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IUIAutomation *u = NULL;
+    IUIAutomationTextPattern *t = NULL;
+    int from = 0, rest = 0;
+    bool ok = CoCreateInstance(&maker, NULL, CLSCTX_INPROC_SERVER, &automation, (void **)&u) == S_OK && u;
+    // The app takes a moment to have written it all.
+    static const DWORD waits[] = { 150, 250, 500, 900 };
+    for (int i = 0; ok && !t && i < 4 && f->turn == F.turn; i++) { Sleep(waits[i]); t = found(u, f, &from, &rest); }
+    while (t) {
+        AcquireSRWLockExclusive(&R.lock);
+        bool on = F.turn == f->turn, asked = F.asked;
+        if (on) F.asked = false;
+        ReleaseSRWLockExclusive(&R.lock);
+        if (!on) break;
+        if (asked) read_again(t, f, from, rest); else WaitForSingleObject(F.wake, 1000);
+    }
+    if (t) IUIAutomationTextPattern_Release(t);
+    if (u) IUIAutomation_Release(u);
+    if (SUCCEEDED(com)) CoUninitialize();
+    free(f);
+    return 0;
+}
+uint32_t dictation_reach_follows(void) { return 1; }
+void dictation_reach_unfollow(void) {
+    AcquireSRWLockExclusive(&R.lock);
+    F.turn++;
+    F.asked = F.fresh = false;
+    free(F.read);
+    F.read = NULL;
+    ReleaseSRWLockExclusive(&R.lock);
+    if (F.wake) SetEvent(F.wake);
+}
+void dictation_reach_follow(const uint8_t *text, uint64_t len) {
+    dictation_reach_unfollow();
+    if (!len || len > 32768) return;
+    if (!F.wake) F.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, NULL, 0);
+    Follow *f = n > 0 ? malloc(sizeof *f + (size_t)n * sizeof(wchar_t)) : NULL;
+    if (!f) return;
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, f->text, n);
+    f->len = n;
+    f->turn = F.turn;
+    HANDLE t = CreateThread(NULL, 0, follow, f, 0, NULL);
+    if (t) CloseHandle(t); else free(f);
+}
+void dictation_reach_reread(void) {
+    AcquireSRWLockExclusive(&R.lock);
+    F.asked = true;
+    ReleaseSRWLockExclusive(&R.lock);
+    if (F.wake) SetEvent(F.wake);
+}
+uint64_t dictation_reach_reading(uint8_t *to, uint64_t cap) {
+    uint64_t got = 0;
+    AcquireSRWLockExclusive(&R.lock);
+    if (F.fresh && (uint64_t)F.size <= cap) { memcpy(to, F.read, (size_t)F.size); got = (uint64_t)F.size + 1; }
+    F.fresh = false;
+    ReleaseSRWLockExclusive(&R.lock);
+    return got;
+}
 uint32_t dictation_reach_allowed(uint32_t ask) { (void)ask; return 1; }

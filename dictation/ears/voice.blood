@@ -40,24 +40,27 @@ pub struct Voice {
     sure: Vec<ears.session.Said>,
     last: Vec<ears.session.Said>,
     pub shown: Vec<ears.session.Said>,
+    /// What was heard after those, only once: it may still change.
+    pub maybe: Vec<ears.session.Said>,
 }
 
 pub fn Voice.new(m: ears.session.Models, language: u64) -> Voice {
-    Voice { session: ears.session.Session.new(m, [language]), sure: Vec.new(), last: Vec.new(), shown: Vec.new() }
+    Voice { session: ears.session.Session.new(m, [language]), sure: Vec.new(), last: Vec.new(), shown: Vec.new(), maybe: Vec.new() }
 }
 
 /// A voice whose words are only wanted at the end, all at once: less work while it speaks, and a
 /// shorter wait after it. `shown` stays behind until then.
 pub fn Voice.silent(m: ears.session.Models, language: u64) -> Voice {
-    Voice { session: ears.session.Session.silent(m, [language]), sure: Vec.new(), last: Vec.new(), shown: Vec.new() }
+    Voice { session: ears.session.Session.silent(m, [language]), sure: Vec.new(), last: Vec.new(), shown: Vec.new(), maybe: Vec.new() }
 }
 
-/// More sound (16 kHz). True: the words to show have changed.
+/// More sound (16 kHz). True: the words to show have changed, sure or not.
 pub fn Voice.hear(mut v: Voice, m: ears.session.Models, sound: [f32]) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
-    let was = v.words()
+    let (was, thought) = (v.words(), v.guess())
     let all = v.session.push(m, sound)
     v.take(all)
-    v.words() != was
+    v.think()
+    v.words() != was || v.guess() != thought
 }
 
 /// Nothing more will be said: every word heard is shown. True: that changed something.
@@ -66,6 +69,7 @@ pub fn Voice.end(mut v: Voice, m: ears.session.Models) -> bool needs { std.tasks
     let all = v.session.finish(m)
     v.take(all)
     v.shown = v.sure.clone()
+    v.maybe.clear()
     v.words() != was
 }
 
@@ -95,11 +99,29 @@ fn Voice.take(mut v: Voice, all: [ears.session.Event]) {
     }
 }
 
+/// The words to show, and when each is said.
+pub fn Voice.timed(v: Voice) -> Vec<ears.text.Word> {
+    let out: Vec<ears.text.Word> = []
+    for w in v.shown { out.push(ears.text.Word { w: w.text.clone(), t: w.start, te: w.end, tw: w.end, ts: Vec.new(), join: w.join, language: "" }) }
+    out
+}
+
+/// The last word is often cut by the end of the sound, and heard wrong: it is shown all the same, for
+/// words to come at once.
+fn Voice.think(mut v: Voice) {
+    v.maybe = if v.last.len() > v.shown.len() { v.last[v.shown.len()..].to_vec() } else { Vec.new() }
+}
+
 /// The words to show, as one text.
-pub fn Voice.words(v: Voice) -> str {
+pub fn Voice.words(v: Voice) -> str { line(v.shown, true) }
+
+/// What follows them and may still change, with the space before it.
+pub fn Voice.guess(v: Voice) -> str { line(v.maybe, v.shown.len() == 0) }
+
+fn line(ws: [ears.session.Said], first: bool) -> str {
     let out = ""
-    for w in v.shown {
-        if !w.join && out.len() > 0 { out.push(" ") }
+    for w in ws {
+        if !w.join && !(first && out.len() == 0) { out.push(" ") }
         out.push(w.text)
     }
     out

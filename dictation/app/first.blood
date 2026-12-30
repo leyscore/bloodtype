@@ -203,7 +203,7 @@ fn Win.held(mut s: Win, what: dictation.reach.Happened, at: u64) needs { dictati
             s.known = -1.0
             s.waves.clear()
             s.coming.clear()
-            if s.ears is .Some(e) { e.ask(.Begin { language: s.c.speaks.clone(), model: "", microphone: s.c.microphone.clone(), have: there(), shows: true, hush: false }) }
+            if s.ears is .Some(e) { e.ask(.Begin { language: s.c.speaks.clone(), model: "", microphone: s.c.microphone.clone(), have: there(), shows: true, drop: false, hush: false, people: false }) }
             s.pool.to_grow = 1.0
             s.pool.to_kick = 1.0
             s.say("On t'écoute", "Listening", "Relâche quand tu as fini.", "Let go when you're done.")
@@ -241,7 +241,7 @@ fn Win.hears_ears(mut s: Win) needs { dictation.reach.Native, std.sys.Env, std.s
     loop {
         let e = if s.ears is .Some(e) { e.told.try_recv() } else { return }
         match move e {
-            .Ok(.Words(w)) => if s.hears && w.len() > 0 { s.sub = w.clone() }
+            .Ok(.Words(w, more)) => if s.hears && w.len() + more.len() > 0 { s.sub = "$w$more" }
             .Ok(.Level(l)) => if s.hears { s.pool.to_kick = std.f32.max(s.pool.to_kick, l * 0.7); s.coming.push(std.f32.pow(l, 0.7)) }
             .Ok(.Language(code)) => if s.step == .Speak { if tongue_of(code) is .Some(t) { s.heard_in = t.title(s.ours); s.known = 0.0 } }
             .Ok(.Foreign(code)) => s.foreign = code.clone()
@@ -388,6 +388,7 @@ fn Win.hears_fetch(mut s: Win) needs { dictation.reach.Native, dictation.sound.N
     if s.bringing.len() > 0 {
         // A model that came is the one that hears from now on.
         s.fetch_failed = !good
+        if good && s.bringing == WHO { s.bringing = ""; s.c.people = true; s.changed(); return }
         if good {
             let id = std.mem.take(mut s.bringing)
             // One that is kept from another app takes the place of the one over there.

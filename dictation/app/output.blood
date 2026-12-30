@@ -34,6 +34,31 @@ pub fn Manner.write(m: Manner, heard: str, language: str, mends: [Mend]) -> str 
     s
 }
 
+/// The same, when several people were heard: each line keeps who speaks.
+pub fn Manner.write_all(m: Manner, heard: str, language: str, mends: [Mend]) -> str {
+    if !heard.starts_with(SPEAKER) || !heard.contains("\n") { return m.write(heard, language, mends) }
+    let out: Vec<str> = []
+    for line in heard.split("\n") {
+        let i = line.find(": ") catch { _ => continue }
+        let text = m.write(line[i + 2..], language, mends)
+        if text.trim().len() > 0 { out.push("${line[..i + 2]}$text") }
+    }
+    std.text.join(out, "\n")
+}
+/// How a person is named, before their number.
+const SPEAKER: str = "Speaker "
+/// What the bubble shows of several lines: the last one, and who says it even when only its end has room.
+fn last_line(s: str) -> str {
+    if !s.starts_with(SPEAKER) { return s.clone() }
+    let from: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == 10 { from = i + 1 } }
+    let line = s[from..].clone()
+    let i = line.find(": ") catch { _ => return line }
+    let all = line[i + 2..].clone()
+    let words = tail(all, 42)
+    if words.len() == all.len() { line } else { "${line[..i + 2]}… $words" }
+}
+
 /// The final stop only. Three dots, "!" and "?" say something.
 fn without_stop(s: str) -> str {
     let t = s.trim()
@@ -150,4 +175,14 @@ test "an app has its own manner, and nothing at all is changed when asked" {
     assert c.manner_in("slack").write("On verra...", "fr", c.mends) == "on verra..."
     c.as_heard = true
     assert c.manner_in("slack").write("Euh, bludtaip est prêt.", "fr", c.mends) == "Euh, bludtaip est prêt."
+}
+
+test "what each person said is written in the manner that was chosen, and still says who" {
+    let heard = "Speaker 1: Euh, bonjour bludtaip.\nSpeaker 2: Bonjour."
+    let m = Manner { small: true, no_stop: true }
+    assert m.write_all(heard, "fr", [Mend { heard: "bludtaip", written: "Bloodtype" }]) == "Speaker 1: bonjour bloodtype\nSpeaker 2: bonjour"
+    assert m.write_all("Bonjour.", "fr", []) == "bonjour"
+    assert last_line(heard) == "Speaker 2: Bonjour." && last_line("Bonjour.") == "Bonjour."
+    let long = last_line("$heard Est-ce que vous pouvez me donner votre adresse exacte, s'il vous plaît ?")
+    assert long.starts_with("Speaker 2: … ") && long.ends_with("s'il vous plaît ?")
 }

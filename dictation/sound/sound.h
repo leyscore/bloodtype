@@ -8,6 +8,7 @@
 int32_t dictation_sound_open(const uint8_t *name, uint64_t len);
 // What was heard since the last time, waiting `ms` at most for `least` samples. Answers how many.
 uint64_t dictation_sound_read(int16_t *to, uint64_t cap, uint64_t least, uint32_t ms);
+// Lets go of the loudspeakers too, once what was played is over: the app stays open all day.
 void dictation_sound_close(void);
 // The names of the microphones, one a line. Answers their length.
 uint64_t dictation_sound_names(uint8_t *to, uint64_t cap);

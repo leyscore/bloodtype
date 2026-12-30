@@ -12,6 +12,22 @@ const LINE: f32 = 420.0
 /// Where it rests, from the bottom, and how high it is.
 const RESTS: f32 = 50.0
 const TALL: f32 = 54.0
+/// And without effects.
+const SLIM: f32 = 44.0
+/// Without effects, a few bars follow the voice on the left: how wide each is, from one to the next, the tallest, and how much
+/// of the voice each one shows.
+const BAR_W: f32 = 3.0
+const BAR_STEP: f32 = 6.0
+const BAR_H: f32 = 19.0
+const SHARES: [f32; 7] = [0.42, 0.74, 0.58, 1.0, 0.66, 0.82, 0.38]
+/// New words come out of the dark over this, in points.
+const DAWN: f32 = 44.0
+/// A word that may still change is this white, and becomes all white over this, in points.
+const PALE: f32 = 0.58
+const TURNS: f32 = 30.0
+/// How wide all the bars are; and a line that is lit everywhere.
+const BARS: f32 = 39.0
+const EVERY: f32 = 1000000.0
 /// The drop: its size before it flies, seconds to become it, then to fly, and the size of a letter, that measures its way.
 const DROP: f32 = 24.0
 const SHRINKS: f32 = 0.17
@@ -25,18 +41,25 @@ const AIR: f32 = 132.0
 const HELD: f32 = -1.0
 
 /// What there is to say. With `button`, a click on it does something, and the cross at its right closes it.
+/// `sure`: how much of the text will not change; all of it when nothing is said of it.
 @derive(Eq)
-pub struct Says { pub text: str = "", pub button: str = "", pub cross: bool = false }
+pub struct Says { pub text: str = "", pub button: str = "", pub sure: Option<u64> = .None, pub cross: bool = false }
 
 pub struct Bubble {
     pub open: bool = false
-    /// Nothing flies nor waves: it comes and goes in its place. How much of it is seen then.
+    /// Nothing flies nor waves, and there is no blood: it comes and goes in its place. How much of it is seen then.
     pub calm: bool = false
     seen: f32 = 0.0
+    /// Without effects: whether it listens, or waits for the words; how loud each bar is now; how far the line is lit, and
+    /// how much of its start is out of sight, in points.
+    voice: bool = false, waits: bool = false, loud: f32 = 0.0, bars: Vec<f32> = [], read: f32 = 0.0, slide: f32 = 0.0
+    /// How far the line is sure, and how far it is all white so far, in points.
+    sure: f32 = EVERY, white: f32 = EVERY
     says: Says = Says {}
     /// Its middle and width now, and how fast they change.
     y: f32 = 160.0, vy: f32 = 0.0, w: f32 = 70.0, vw: f32 = 0.0, h: f32 = 54.0
-    kick: f32 = 0.0, time: f32 = 0.0
+    /// How much its edge waves, that follows how loud it is without ever jumping. `room`: the width it goes to.
+    kick: f32 = 0.0, stir: f32 = 0.0, vkick: f32 = 0.0, vslide: f32 = 0.0, time: f32 = 0.0, room: f32 = 0.0
     line: dictation.reach.Line = dictation.reach.Line {}
     button: dictation.reach.Line = dictation.reach.Line {}
     k: f32 = 1.0
@@ -60,14 +83,54 @@ pub fn Bubble.say(mut b: Bubble, s: Says) needs { dictation.reach.Native } {
     b.gone = HELD
     b.goal = .None
     b.air = 0.0
+    if b.waits || !b.shown { b.voice = false; b.waits = false }
+    b.keep_lit(s)
     b.line = if s.text.len() > 0 { dictation.reach.draw_line(tail(s.text, 90), TEXT * b.k, 500) } else { dictation.reach.Line {} }
     b.button = if s.button.len() > 0 { dictation.reach.draw_line(s.button, 14.0 * b.k, 600) } else { dictation.reach.Line {} }
-    b.kick = std.f32.max(b.kick, 0.5)
-    b.says = Says { text: s.text.clone(), button: s.button.clone(), cross: s.cross }
+    // It waves as it comes, and not at each word.
+    if !b.shown { b.stir = 0.5 }
+    // Drawn once more, without effects.
+    if b.calm { b.kick = 0.5 }
+    b.says = Says { text: s.text.clone(), button: s.button.clone(), sure: s.sure, cross: s.cross }
 }
+/// It listens from now on.
+pub fn Bubble.listen(mut b: Bubble) { b.voice = true; b.waits = false; b.loud = 0.0; b.bars = Vec.filled<f32>(SHARES.len(), 0.0) }
+/// The words that were there already stay lit, wherever the new line puts them.
+fn Bubble.keep_lit(mut b: Bubble, s: Says) needs { dictation.reach.Native } {
+    let (old, new) = (tail(b.says.text, 90), tail(s.text, 90))
+    // Only words that are heard can change: anything else is white at once.
+    let listened = b.shown && b.says.sure is .Some(_)
+    b.sure = if s.sure is .Some(n) { b.long(new[..std.num.min(new.len(), n.saturating_sub(s.text.len() - new.len()))]) } else { EVERY }
+    if s.sure is .None { b.white = EVERY } else if !listened { b.white = 0.0 }
+    if !b.shown || s.button.len() > 0 || new.len() == 0 { b.read = if s.button.len() > 0 { 9999.0 } else { 0.0 }; b.slide = 0.0; return }
+    // The start of a long text is cut: what is left of it was further on.
+    let cut = 0u64
+    let head = first_word(new)
+    if head > 0 && !old.starts_with(new[..head]) { cut = old.find(new[..head]) catch { _ => 0 } }
+    if cut > 0 { let w = b.long(old[..cut]); b.read = std.f32.max(0.0, b.read - w); b.white = std.f32.max(0.0, b.white - w); b.slide = std.f32.max(0.0, b.slide - w) }
+    let kept = b.long(new[..same(old[cut..], new)])
+    b.read = std.f32.min(b.read, kept)
+    if s.sure is .Some(_) { b.white = std.f32.min(b.white, kept) }
+}
+fn Bubble.long(b: Bubble, s: str) -> f32 needs { dictation.reach.Native } { if s.len() == 0 { 0.0 } else { dictation.reach.draw_line(s, TEXT * b.k, 500).w.to_f32() / b.k } }
+/// Where the second word ends, or the whole of it.
+fn first_word(s: str) -> u64 {
+    let (i, n) = (0u64, 0u64)
+    while i < s.len() { if s.byte(i) == ' ' { n += 1; if n == 2 { return i } }; i += 1 }
+    i
+}
+/// How much two texts have in common from their start, in whole letters.
+fn same(a: str, b: str) -> u64 {
+    let i = 0u64
+    while i < a.len() && i < b.len() && a.byte(i) == b.byte(i) { i += 1 }
+    if i < b.len() && i > 0 { let j = before(b, i); let whole = j; while whole < i { whole = after(b, whole) }; if whole > i { return j } }
+    i
+}
+fn after(s: str, i: u64) -> u64 { let j = i + 1; while j < s.len() && before(s, j + 1) == before(s, j) { j += 1 }; j }
+
 pub fn Bubble.close(mut b: Bubble) { b.open = false; b.gone = HELD; b.goal = .None; b.air = 0.0 }
 /// The keys were let go: a drop again, that waits for the words.
-pub fn Bubble.let_go(mut b: Bubble) { if b.open && !b.calm { b.gone = 0.0; b.was = b.w; b.goal = .None; b.air = 0.0 } }
+pub fn Bubble.let_go(mut b: Bubble) { b.waits = b.voice; b.loud = 0.0; if b.open && !b.calm { b.gone = 0.0; b.was = b.w; b.goal = .None; b.air = 0.0 } }
 /// The words are here: it goes where they are written. `to`: pixels from the middle of the bottom of the screen.
 pub fn Bubble.fly(mut b: Bubble, to: Option<(i32, i32)>) {
     if b.gone < 0.0 { b.close(); return }
@@ -77,7 +140,7 @@ pub fn Bubble.fly(mut b: Bubble, to: Option<(i32, i32)>) {
 /// Whether it moves too fast for a picture to be missed.
 pub fn Bubble.hurries(b: Bubble) -> bool { b.gone >= 0.0 }
 /// How loud the voice is.
-pub fn Bubble.hear(mut b: Bubble, level: f32) { if !b.calm { b.kick = std.f32.max(b.kick, level) } }
+pub fn Bubble.hear(mut b: Bubble, level: f32) { if b.calm { b.loud = std.f32.max(b.loud, std.f32.pow(std.f32.clamp(level * 1.5, 0.0, 1.0), 0.8)) } else { b.stir = std.f32.max(b.stir, level) } }
 /// Whether it moves, or shows at all.
 pub fn Bubble.lives(b: Bubble) -> bool { b.open || b.shown }
 
@@ -92,8 +155,33 @@ fn tail(s: str, most: u64) -> str {
 
 fn Bubble.wide(b: Bubble) -> f32 {
     let w = std.f32.min(b.line.w.to_f32() / b.k, LINE)
+    if b.calm && b.voice { return 36.0 + BARS + (if w > 0.0 { w + 13.0 } else { 0.0 }) }
     if b.button.w > 0 { w += b.button.w.to_f32() / b.k + 44.0 }
     std.f32.max(120.0, w + 48.0 + (if b.says.cross { 26.0 } else { 0.0 }))
+}
+
+/// Where it is, how wide and how agitated, `dt` seconds later.
+fn Bubble.move_on(mut b: Bubble, dt: f32) {
+    // What was heard may still change: it widens at once, and narrows little by little.
+    let wide = b.wide()
+    b.room = if b.says.sure is .None || wide >= b.room { wide } else { b.room + (wide - b.room) * nearer(dt, 2.5) }
+    // Softer while words come, one after the other.
+    let (pull, brake): (f32, f32) = if b.says.sure is .Some(_) { (140.0, 23.7) } else { (190.0, 26.0) }
+    let left = std.f32.min(dt, 0.1)
+    // The springs are stiff: small steps.
+    while left > 0.0 {
+        let d = std.f32.min(left, 0.008)
+        left -= d
+        let y = if b.open { HIGH - RESTS } else { HIGH + 46.0 }
+        b.vy += ((y - b.y) * 190.0 - b.vy * 23.0) * d
+        b.y += b.vy * d
+        b.vw += (((if b.open { b.room } else { 70.0 }) - b.w) * pull - b.vw * brake) * d
+        b.w = std.f32.max(40.0, b.w + b.vw * d)
+        b.h += (TALL - b.h) * std.f32.min(1.0, d * 16.0)
+        b.vkick += ((b.stir - b.kick) * 120.0 - b.vkick * 22.0) * d
+        b.kick = std.f32.max(0.0, b.kick + b.vkick * d)
+        b.stir *= std.f32.exp(0.0 - d * 3.0)
+    }
 }
 
 /// A moment later, `dt` seconds: moves and shows it.
@@ -101,18 +189,7 @@ pub fn Bubble.step(mut b: Bubble, dt: f32) needs { dictation.reach.Native, std.t
     if !b.lives() { return }
     if b.calm { b.stay_still(dt); return }
     if b.gone >= 0.0 && b.gone + dt >= SHRINKS && b.goal is .Some(to) { b.fly_on(to, dt); return }
-    let left = std.f32.min(dt, 0.1)
-    // The springs are stiff: small steps.
-    while left > 0.0 {
-        let d = std.f32.min(left, 0.008)
-        left -= d
-        let y = if b.open { HIGH - RESTS } else { HIGH + 46.0 }
-        b.vy += ((y - b.y) * 210.0 - b.vy * 19.0) * d
-        b.y += b.vy * d
-        b.vw += (((if b.open { b.wide() } else { 70.0 }) - b.w) * 190.0 - b.vw * 20.0) * d
-        b.w = std.f32.max(40.0, b.w + b.vw * d)
-        b.h += (TALL - b.h) * std.f32.min(1.0, d * 16.0)
-    }
+    b.move_on(dt)
     if b.gone >= 0.0 {
         b.gone += dt
         let e = soft(b.gone / SHRINKS)
@@ -123,31 +200,118 @@ pub fn Bubble.step(mut b: Bubble, dt: f32) needs { dictation.reach.Native, std.t
         b.w = b.was + (DROP - b.was) * e + beat
         b.h = TALL + (DROP - TALL) * e + beat
     }
-    b.kick *= std.f32.exp(0.0 - dt * 4.0)
     b.time += dt
+    b.follow(dt)
+    b.whiten(dt)
     if !b.open && b.y > HIGH + 38.0 { b.shown = false; dictation.reach.hide_over(); return }
     b.shown = true
     let p = b.paint()
     dictation.reach.show_over(p.px, p.w, p.h, b.open && b.gone < 0.0 && (b.button.w > 0 || b.says.cross), (0, 0))
 }
 
-/// The same without its liquid: it is there or not, and only as wide as its words.
+/// Without effects, as other apps have it: a plain dark pill that comes and goes in its place, a few bars that follow the
+/// voice, and words that light up as they come.
 fn Bubble.stay_still(mut b: Bubble, dt: f32) needs { dictation.reach.Native, std.tasks.Tasks } {
-    b.seen = std.f32.clamp(b.seen + (if b.open { dt } else { 0.0 - dt }) / 0.12, 0.0, 1.0)
-    if !b.open && b.seen <= 0.0 { b.shown = false; dictation.reach.hide_over(); return }
-    // Drawn once more only when it says something else.
-    if b.open && b.seen >= 1.0 && b.shown && b.kick == 0.0 { return }
+    let was = b.seen
+    b.seen = std.f32.clamp(b.seen + (if b.open { dt } else { 0.0 - dt }) / 0.16, 0.0, 1.0)
+    if !b.open && b.seen <= 0.0 { b.shown = false; b.voice = false; dictation.reach.hide_over(); return }
     b.y = HIGH - RESTS
-    b.h = TALL
-    if b.open { b.w = b.wide() }
-    b.time = 0.0
+    b.h = SLIM
+    if b.open {
+        let to = b.wide()
+        b.w = if !b.shown || std.f32.abs(to - b.w) < 0.3 { to } else { b.w + (to - b.w) * nearer(dt, 13.0) }
+    }
+    let out = b.follow(dt)
+    let lit = b.read >= b.line.w.to_f32() / b.k + DAWN
+    b.whiten(dt)
+    if b.voice {
+        b.time += dt
+        // The middle first, its neighbours a little after; up at once, down slowly.
+        for i in 0..b.bars.len() {
+            let far = std.f32.abs(i.to_f32() - 3.0)
+            let to = b.loud * SHARES[i]
+            b.bars[i] += (to - b.bars[i]) * nearer(dt, (if to > b.bars[i] { 20.0 } else { 9.0 }) / (1.0 + far * 0.35))
+        }
+        b.loud *= std.f32.exp(0.0 - dt * 5.0)
+    }
+    // Drawn once more only when something changed.
+    let still = b.open && was >= 1.0 && b.shown && !b.voice && lit && b.w == b.wide() && b.slide == out && b.kick == 0.0
     b.shown = true
-    let up = b.kick
+    if still { return }
     b.kick = 0.0
-    let p = b.paint()
-    b.kick = if b.seen < 1.0 { up } else { 0.0 }
-    if b.seen < 1.0 { for i in 0..p.px.len() { p.px[i] = (p.px[i].to_f32() * b.seen + 0.5).to_u8() } }
+    let p = b.paint_plain()
+    let e = soft(b.seen)
+    if e < 1.0 { for i in 0..p.px.len() { p.px[i] = (p.px[i].to_f32() * e + 0.5).to_u8() } }
     dictation.reach.show_over(p.px, p.w, p.h, b.open && (b.button.w > 0 || b.says.cross), (0, 0))
+}
+
+/// The line slides to its end, and its new words come out of the dark. How much of its start will be out of sight.
+fn Bubble.follow(mut b: Bubble, dt: f32) -> f32 {
+    let line = b.line.w.to_f32() / b.k
+    let out = std.f32.max(0.0, line - LINE)
+    if b.calm {
+        b.slide = if std.f32.abs(out - b.slide) < 0.3 { out } else { b.slide + (out - b.slide) * nearer(dt, 12.0) }
+    } else {
+        // As the bubble widens: it sets off gently too.
+        let left = std.f32.min(dt, 0.1)
+        while left > 0.0 { let d = std.f32.min(left, 0.008); left -= d; b.vslide += ((out - b.slide) * 140.0 - b.vslide * 23.7) * d; b.slide = std.f32.clamp(b.slide + b.vslide * d, 0.0, std.f32.max(line, 0.0)) }
+    }
+    // What was heard only once comes sooner: it is pale, and does not startle.
+    let quick: f32 = if b.sure < EVERY { 2.5 } else { 1.0 }
+    b.read = std.f32.min(b.read + std.f32.max(230.0, (line + DAWN - b.read) * 7.0) * quick * std.f32.min(dt, 0.1), line + DAWN)
+    out
+}
+
+/// The words that are sure now become all white, from the first to the last.
+fn Bubble.whiten(mut b: Bubble, dt: f32) {
+    let to = b.sure + (if b.sure > 0.0 { TURNS } else { 0.0 })
+    if b.white < to { b.white = std.f32.min(b.white + std.f32.max(260.0, (to - b.white) * 8.0) * std.f32.min(dt, 0.1), to) }
+}
+
+/// How much of its way something goes in `dt` seconds, `a` times quicker than in one.
+fn nearer(dt: f32, a: f32) -> f32 { 1.0 - std.f32.exp(0.0 - std.f32.min(dt, 0.1) * a) }
+
+fn Bubble.paint_plain(b: Bubble) -> dictation.art.Picture needs { std.tasks.Tasks } {
+    let w = b.width()
+    let p = dictation.art.Liquid { shape: .Bubble, plain: true, w, h: HIGH, k: b.k, x: w / 2.0, y: b.y, hw: b.w / 2.0, hh: b.h / 2.0, r: 15.0, base: HIGH }.paint(0.25)
+    let left = w / 2.0 - b.w / 2.0 + (if b.voice { 18.0 } else { 24.0 })
+    let right = w / 2.0 + b.w / 2.0 - 8.0
+    if b.voice {
+        // While the words are awaited, a slow light goes along them.
+        for i in 0..b.bars.len() {
+            let a = if b.waits { 0.55 + 0.35 * std.f32.sin(b.time * 5.0 - i.to_f32() * 0.7) } else { 0.62 + 0.38 * std.f32.min(1.0, b.bars[i] * 1.6) }
+            let h = BAR_W + (BAR_H - BAR_W) * std.f32.min(1.0, b.bars[i])
+            bar(mut p, (left + i.to_f32() * BAR_STEP) * b.k, (b.y - h / 2.0) * b.k, BAR_W * b.k, h * b.k, a)
+        }
+        left += BARS + 13.0
+    }
+    if b.line.w > 0 {
+        let gone = b.slide * b.k
+        ink(mut p, b.line, left * b.k - gone, (b.y + 5.4) * b.k, left * b.k - (if gone > 0.0 { 0.0 } else { 6.0 * b.k }), right * b.k, if gone > 0.0 { 26.0 * b.k } else { 6.0 * b.k }, 0.96, left * b.k - gone + b.read * b.k, DAWN * b.k, left * b.k - gone + b.white * b.k, TURNS * b.k)
+    }
+    let shown = std.f32.min(b.line.w.to_f32() / b.k, LINE)
+    if b.button.w > 0 {
+        let x = left + shown + 20.0
+        let wide = b.button.w.to_f32() / b.k + 24.0
+        if x + wide < w / 2.0 + b.w / 2.0 - 4.0 { pill(mut p, x * b.k, (b.y - 15.0) * b.k, wide * b.k, 30.0 * b.k) }
+        ink(mut p, b.button, (x + 12.0) * b.k, (b.y + 5.0) * b.k, 0.0, right * b.k, 1.0, 1.0, EVERY, 1.0, EVERY, 1.0)
+    }
+    if b.says.cross { cross(mut p, (w / 2.0 + b.w / 2.0 - 24.0) * b.k, b.y * b.k, 4.5 * b.k, 0.9 * b.k) }
+    p
+}
+/// A round bar, gray with a little red in it.
+fn bar(mut p: dictation.art.Picture, x: f32, y: f32, w: f32, h: f32, a: f32) {
+    let c: [f32; 3] = [205.0, 170.0, 172.0]
+    let r = w / 2.0
+    for j in std.f32.max(0.0, y - 1.0).to_u64()..std.f32.max(0.0, y + h + 2.0).to_u64() {
+        for i in std.f32.max(0.0, x - 1.0).to_u64()..std.f32.max(0.0, x + w + 2.0).to_u64() {
+            if i >= p.w || j >= p.h { continue }
+            let (qx, qy) = (i.to_f32() + 0.5 - x - r, std.f32.max(std.f32.abs(j.to_f32() + 0.5 - y - h / 2.0) - h / 2.0 + r, 0.0))
+            let m = a * std.f32.clamp(r - std.f32.sqrt(qx * qx + qy * qy) + 0.5, 0.0, 1.0)
+            let at = (j * p.w + i) * 4
+            for n in 0..3u64 { p.px[at + n] = (p.px[at + n].to_f32() * (1.0 - m) + c[n] * m + 0.5).to_u8() }
+        }
+    }
 }
 
 /// From 0 to 1, slow at both ends.
@@ -208,17 +372,19 @@ fn Bubble.paint(b: Bubble) -> dictation.art.Picture needs { std.tasks.Tasks } {
     // The words leave before it is small.
     let a = if b.gone < 0.0 { 1.0f32 } else { std.f32.max(0.0, 1.0 - b.gone / 0.15) }
     if a <= 0.0 { return p }
-    let left = w / 2.0 - b.wide() / 2.0 + 24.0
+    // Words that come one after the other are held by the left of the bubble, and go with it; a message is at its place at once.
+    let left = w / 2.0 - (if b.gone >= 0.0 { b.was } else if b.says.sure is .Some(_) { b.w } else { b.wide() }) / 2.0 + 24.0
     let clip = ((w / 2.0 - b.w / 2.0 + 14.0) * b.k, (w / 2.0 + b.w / 2.0 - 14.0) * b.k)
     let base = (b.y + 5.4) * b.k
     let shown = std.f32.min(b.line.w.to_f32(), LINE * b.k)
-    let hidden = b.line.w.to_f32() - shown
-    ink(mut p, b.line, left * b.k - hidden, base, if hidden > 0.0 { std.f32.max(clip.0, left * b.k) } else { clip.0 }, clip.1, if hidden > 0.0 { 26.0 * b.k } else { 6.0 * b.k }, a)
+    let hidden = if b.button.w > 0 { b.line.w.to_f32() - shown } else { b.slide * b.k }
+    let start = left * b.k - hidden
+    ink(mut p, b.line, start, base, if hidden > 0.0 { std.f32.max(clip.0, left * b.k) } else { clip.0 }, clip.1, if hidden > 0.0 { 26.0 * b.k } else { 6.0 * b.k }, a, start + b.read * b.k, DAWN * b.k, start + b.white * b.k, TURNS * b.k)
     if b.button.w > 0 {
         let x = left + shown / b.k + 20.0
         let wide = b.button.w.to_f32() / b.k + 24.0
         if x + wide < w / 2.0 + b.w / 2.0 - 4.0 { pill(mut p, x * b.k, (b.y - 15.0) * b.k, wide * b.k, 30.0 * b.k) }
-        ink(mut p, b.button, (x + 12.0) * b.k, (b.y + 5.0) * b.k, clip.0, clip.1, 1.0, 1.0)
+        ink(mut p, b.button, (x + 12.0) * b.k, (b.y + 5.0) * b.k, clip.0, clip.1, 1.0, 1.0, EVERY, 1.0, EVERY, 1.0)
     }
     if b.says.cross { cross(mut p, (w / 2.0 + b.w / 2.0 - 24.0) * b.k, b.y * b.k, 4.5 * b.k, 0.9 * b.k) }
     p
@@ -230,8 +396,10 @@ fn lighten(mut p: dictation.art.Picture, x: u64, y: u64, a: f32) {
     let at = (y * p.w + x) * 4
     for c in 0..4u64 { p.px[at + c] = std.f32.min(255.0, p.px[at + c].to_f32() * (1.0 - a) + 255.0 * a + 0.5).to_u8() }
 }
-/// A line of text, from `x`, standing on `y`; nothing of it left of `from` or right of `to`, where it fades over `fade`.
-fn ink(mut p: dictation.art.Picture, l: dictation.reach.Line, x: f32, y: f32, from: f32, to: f32, fade: f32, a: f32) {
+/// A line of text, from `x`, standing on `y`; nothing of it left of `from` or right of `to`, where it fades over `fade`. It is
+/// lit up to `lit`, little by little over `dawn`, and all
+/// white up to `white`, pale after it.
+fn ink(mut p: dictation.art.Picture, l: dictation.reach.Line, x: f32, y: f32, from: f32, to: f32, fade: f32, a: f32, lit: f32, dawn: f32, white: f32, turns: f32) {
     let (x0, y0) = (std.f32.round(x).to_i64(), std.f32.round(y).to_i64() - l.up.to_i64())
     for j in 0..l.h {
         let py = y0 + j.to_i64()
@@ -242,7 +410,7 @@ fn ink(mut p: dictation.art.Picture, l: dictation.reach.Line, x: f32, y: f32, fr
             if c == 0 || px < 0 { continue }
             let f = px.to_f32()
             if f < from || f > to { continue }
-            lighten(mut p, px.to_u64(), py.to_u64(), c.to_f32() / 255.0 * a * std.f32.min(1.0, std.f32.min((f - from) / fade, (to - f) / fade)))
+            lighten(mut p, px.to_u64(), py.to_u64(), c.to_f32() / 255.0 * a * soft((lit - f) / dawn) * (PALE + (1.0 - PALE) * soft((white - f) / turns)) * std.f32.min(1.0, std.f32.min((f - from) / fade, (to - f) / fade)))
         }
     }
 }
@@ -267,6 +435,24 @@ fn cross(mut p: dictation.art.Picture, x: f32, y: f32, r: f32, half: f32) {
     }
 }
 
+test "a loud voice moves the edge without a jump, and a shorter word does not shake the bubble" {
+    let b = Bubble { open: true, shown: true, says: Says { text: "un", sure: .Some(0) }, y: HIGH - RESTS, w: 200.0, room: 200.0 }
+    provide { dictation.reach.Native } { provide { std.tasks.PoolTasks } {
+        let (most, was) = (0.0f32, b.kick)
+        for i in 0..60u64 {
+            if i % 3 == 0 { b.hear(if i % 6 == 0 { 1.0 } else { 0.1 }) }
+            let w = b.w
+            b.move_on(0.016)
+            most = std.f32.max(most, std.f32.abs(b.kick - was))
+            was = b.kick
+            // Its words take less than it is wide: it narrows, slowly, and all the way.
+            assert b.w <= w + 0.01 && w - b.w < 4.0
+        }
+        assert most < 0.15 && b.kick > 0.5
+        for _ in 0..200u64 { b.move_on(0.016) }
+        assert b.kick < 0.01
+    } }
+}
 test "the end of a long text begins with a whole word" {
     assert tail("un deux trois", 20) == "un deux trois"
     assert tail("un deux été trois", 8) == "trois"
@@ -277,13 +463,45 @@ test "the drop flies all of its way, however late the words come" {
     assert takes_off(0.6, 0.007) < 0.008
     assert takes_off(3.0, 0.3) < 0.035
 }
+test "what two texts share ends with a whole letter" {
+    assert same("un deux", "un dix") == 4
+    assert same("un é", "un è") == 3
+    assert same("un", "un deux") == 2 && same("", "un") == 0
+    assert first_word("un deux trois") == 7 && first_word("un") == 2
+}
 test "a line of text has a size and some ink" {
     provide { dictation.reach.Native } {
-        let font = std.enc.base64_decode_vec(ONEST_MEDIUM, .Standard) catch { _ => [] }
+        let font = unzipped(ONEST_MEDIUM)
         assert font.len() > 50000
         dictation.reach.use_font(font)
         let l = dictation.reach.draw_line("Bonjour é", 30.0, 500)
         assert l.w > 100 && l.w < 200 && l.h > 30 && l.up > 20 && l.up < l.h
         assert l.cover.any({ c => c == 255 })
     }
+}
+test "without effects the bubble is a plain dark pill" {
+    let b = Bubble { open: true, calm: true, shown: true, w: 200.0, h: SLIM, y: HIGH - RESTS }
+    provide { std.tasks.PoolTasks } {
+        let p = b.paint_plain()
+        let at = ((HIGH - RESTS).to_u64() * p.w + p.w / 2) * 4
+        assert p.px[at] < 40 && p.px[at] - p.px[at + 1] < 6 && p.px[at + 3] == 255
+        // Nothing red anywhere.
+        for i in 0..p.w * p.h { assert p.px[i * 4] <= p.px[i * 4 + 1] + 6 }
+    }
+}
+test "a word that may still change is pale, and becomes white" {
+    provide { dictation.reach.Native } { provide { std.tasks.PoolTasks } {
+        let font = unzipped(ONEST_MEDIUM)
+        dictation.reach.use_font(font)
+        let b = Bubble { open: true, calm: true, shown: true }
+        b.keep_lit(Says { text: "un deux", sure: .Some(3) })
+        b.says = Says { text: "un deux", sure: .Some(3) }
+        for _ in 0..40u64 { b.whiten(0.05) }
+        assert b.white == b.sure + TURNS && b.sure > 10.0 && b.sure < b.long("un deux")
+        // Another word in its place starts pale; the one before it stays white.
+        b.keep_lit(Says { text: "un dix fois", sure: .Some(6) })
+        assert b.white >= b.long("un") && b.white <= b.long("un d") && b.sure > b.white
+        b.keep_lit(Says { text: "Copié" })
+        assert b.white == EVERY && b.sure == EVERY
+    } }
 }

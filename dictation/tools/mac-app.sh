@@ -13,7 +13,7 @@ mkdir -p "$1"
 out=$(cd "$1" && pwd)
 cd "$here/../.."
 app="$out/Bloodtype.app"
-version=0.1.2
+version=0.2.0
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 if [ -n "${OBJECTS:-}" ]; then
   # What mac-kit.sh made: only what talks to the system is compiled here.

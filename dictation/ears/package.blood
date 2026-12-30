@@ -1,4 +1,4 @@
-/// `ears`: the engine that writes down a voice, from pipe-ears 0.1.0 at 7a39808, with `Gguf.whole` added. Apache-2.0 (`LICENSE`, `NOTICE`).
+/// `ears`: the engine that writes down a voice, from blood-stt of 30 December 2026, with `Gguf.whole` and `Guesser.likeliest` added. Apache-2.0 (`LICENSE`, `NOTICE`).
 Package {
     name: "ears"
     caps: [.Fs, .Clock, .Scheduler]

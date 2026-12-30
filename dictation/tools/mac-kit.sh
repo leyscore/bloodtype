@@ -12,6 +12,7 @@ git archive HEAD | tar x -C "$D"; k="$D/kit/bloodtype-kit"; mkdir -p "$k/objects
 sed -i 's/SDOT: bool = false/SDOT: bool = true/' "$D/dictation/ears/cpu.blood"
 sed -i 's/ears\.card\.Cards\.No/ears.card.Metal, ears.card.Cards.Mac/' "$D/dictation/app/main.blood"
 (cd "$D" && BLOOD_CPU=apple-m1 blood build dictation.app.main --target aarch64-apple-darwin --emit ir -o "$D/ll" --release | tail -1)
+python3 dictation/tools/lean.py "$D/ll"
 flags=$(sed -n 's/^cflags: //p' "$D/ll/MANIFEST.txt")
 ls "$D"/ll/*.ll | xargs -P4 -I{} sh -c "clang-19 -c $flags"' "$1" -o "$2/$(basename "$1" .ll).o"' _ {} "$k/objects"
 cp -r "$D/ll/native" "$D/ll/MANIFEST.txt" "$k/objects/"

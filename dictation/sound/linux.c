@@ -18,6 +18,7 @@ static struct {
     int (*read)(void *, void *, size_t, int *);
     int (*write)(void *, const void *, size_t, int *);
     void (*free)(void *);
+    int (*drain)(void *, int *);
     pthread_mutex_t lock;
     pthread_cond_t came;
     pthread_t thread, player;
@@ -34,8 +35,18 @@ static bool ready(void) {
     *(void **)&M.read = dlsym(l, "pa_simple_read");
     *(void **)&M.write = dlsym(l, "pa_simple_write");
     *(void **)&M.free = dlsym(l, "pa_simple_free");
+    *(void **)&M.drain = dlsym(l, "pa_simple_drain");
     *(void **)&M.make = dlsym(l, "pa_simple_new");
-    return M.make && M.read && M.write && M.free;
+    return M.make && M.drain && M.read && M.write && M.free;
+}
+
+// The loudspeakers, open since the first sound.
+static struct { pthread_mutex_t one; void *to; } Out = { .one = PTHREAD_MUTEX_INITIALIZER };
+static void rest(void) {
+    int e;
+    pthread_mutex_lock(&Out.one);
+    if (Out.to) { M.drain(Out.to, &e); M.free(Out.to); Out.to = NULL; }
+    pthread_mutex_unlock(&Out.one);
 }
 
 static void *pump(void *unused) {
@@ -94,6 +105,7 @@ void dictation_sound_close(void) {
     M.in = NULL;
     free(M.ring);
     M.ring = NULL;
+    rest();
 }
 
 uint64_t dictation_sound_names(uint8_t *to, uint64_t cap) {
@@ -117,18 +129,16 @@ uint64_t dictation_sound_names(uint8_t *to, uint64_t cap) {
 typedef struct { uint64_t n, turn; int16_t s[]; } Clip;
 static _Atomic uint64_t turns;
 static void *play(void *arg) {
-    static void *out;
-    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
     Clip *c = arg;
     int e;
     Spec s = { 3, 44100, 1 };
     // Once it is out of sound it stops, and starts again with the next one: at 0 its clock would run on, past them.
     Attr a = { UINT32_MAX, 4096, 2, UINT32_MAX, UINT32_MAX };
-    pthread_mutex_lock(&one);
-    if (!out) out = M.make(NULL, "Bloodtype", 1, NULL, "Keys", &s, NULL, &a, &e);
+    pthread_mutex_lock(&Out.one);
+    if (!Out.to) Out.to = M.make(NULL, "Bloodtype", 1, NULL, "Keys", &s, NULL, &a, &e);
     // In small parts: a new sound does not wait for the end of a long one.
-    for (uint64_t i = 0; out && i < c->n && c->turn == turns; i += 1024) M.write(out, c->s + i, (c->n - i < 1024 ? c->n - i : 1024) * 2, &e);
-    pthread_mutex_unlock(&one);
+    for (uint64_t i = 0; Out.to && i < c->n && c->turn == turns; i += 1024) M.write(Out.to, c->s + i, (c->n - i < 1024 ? c->n - i : 1024) * 2, &e);
+    pthread_mutex_unlock(&Out.one);
     free(c);
     return NULL;
 }

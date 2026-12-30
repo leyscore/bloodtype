@@ -61,6 +61,12 @@ fn wrong_in(wrong: [f64], code: str) -> Option<f64> {
     if i < wrong.len() && wrong[i] > 0.0 { .Some(wrong[i]) } else { .None }
 }
 
+/// NVIDIA's Nemotron 3 Diarization, under OpenMDW 1.1: it tells the people of a recording apart, up to eight, whatever model writes.
+/// How the window calls it while it comes.
+const WHO: str = "who"
+fn who_pack() -> Pack { Pack { name: "Nemotron-3-Diarization.q8_0.gguf", size: 107012128, sum: "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1", from: "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/52a432672732425e4c19765b9fec9b5810e6f4ba/", zipped: false } }
+fn who_here(dir: str) -> bool needs { std.sys.Fs } { let p = who_pack(); weight_of("$dir/${p.name}") == p.size }
+
 fn pack_of_model(m: Model) -> Pack { Pack { name: m.file.clone(), size: m.size, sum: m.sum.clone(), from: m.from.clone(), zipped: false } }
 /// The model, and what is not here yet of the two files that every model needs.
 pub fn fetch_model(id: str) -> Option<Fetch> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {

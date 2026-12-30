@@ -1,0 +1,136 @@
+//! Who says what, while people speak. `ears.who` looks at the sound again each second or so: who said the last words may still
+//! change, and what is older than ten seconds does not.
+namespace ears.live
+
+/// New sound before looking again: a second, or later on a slow machine.
+const STEP: u64 = 16000
+/// A person counts once they were heard for a second in all: a cough or a door is nobody.
+const HEARD: u64 = 100
+/// What one person says is written by parts of about this long (15 s): the last one is heard again as it grows.
+const PART: u64 = 1500
+/// Two parts are the same one when their ends moved by less than this (0.2 s).
+const NEAR: u64 = 5
+/// How long after its sound TinyASR says a word is, in a live voice (seconds).
+const LATE: f64 = 0.0
+
+struct Written { part: ears.talk.Part, words: str }
+
+pub struct Talk {
+    room: ears.who.Room,
+    /// The sound still needed, and how many samples came before it.
+    sound: Vec<f32>,
+    before: u64,
+    /// Samples when it was last looked at, and how many to wait for now.
+    looked: u64,
+    wait: u64,
+    /// The chances of all the sound, the last ones being a guess.
+    chances: Vec<f32>,
+    written: Vec<Written>,
+}
+
+pub fn Talk.new() -> Talk { Talk { room: ears.who.Room.live(), sound: Vec.new(), before: 0, looked: 0, wait: STEP, chances: Vec.new(), written: Vec.new() } }
+
+/// More sound (16 kHz). True: who speaks was looked at again. `keeps`: the sound of parts not written yet will be asked for.
+pub fn Talk.hear(mut t: Talk, m: ears.who.Who, x: [f32], keeps: bool) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    ears.num.append(mut t.sound, x)
+    let all = t.before + t.sound.len()
+    if all < t.looked + t.wait { return false }
+    let began = std.sys.Clock.now()
+    m.hear(mut t.room, t.sound, false)
+    t.chances = t.room.chances.clone()
+    ears.num.append(mut t.chances, m.guess(t.room, t.sound))
+    t.looked = all
+    // a third of the time at most
+    t.wait = std.num.max(STEP, ((std.sys.Clock.now() - began) / 1000) * 48 / 1000)
+    t.drop(keeps)
+    true
+}
+
+/// The last sound, when `end` comes at once: it is looked at there.
+pub fn Talk.add(mut t: Talk, x: [f32]) { ears.num.append(mut t.sound, x) }
+
+/// Whether one person at most was heard, whatever is in the sound that was not looked at yet: `end` would change nothing.
+pub fn Talk.alone(t: Talk) -> bool {
+    let first: Option<u64> = .None
+    for p in ears.who.turns(t.chances) { if first is .Some(w) { if w != p.who { return false } } else { first = .Some(p.who) } }
+    first is .Some(_) && t.before + t.sound.len() < t.looked + HEARD * 160
+}
+
+/// Nothing more will be said.
+pub fn Talk.end(mut t: Talk, m: ears.who.Who) needs { std.tasks.Tasks } {
+    m.hear(mut t.room, t.sound, true)
+    t.chances = t.room.chances.clone()
+}
+
+/// Forgets the sound that nothing will ask for.
+fn Talk.drop(mut t: Talk, keeps: bool) {
+    let n = t.room.past()
+    if keeps {
+        let sure = t.sure()
+        for p in ears.talk.parts(t.chances, PART) {
+            if p.to < sure && t.find(p) is .Some(_) { continue }
+            n = std.num.min(n, if p.a * 640 > t.before { p.a * 640 - t.before } else { 0 })
+            break
+        }
+    }
+    n = n / 1280 * 1280
+    // not at each second: what stays is moved
+    if n < 160000 { return }
+    t.sound.drop_front(n)
+    t.before += n
+    t.room.forget(n)
+}
+/// What is before this hundredth of a second will not change.
+fn Talk.sure(t: Talk) -> u64 { let n = t.room.chances.len() / ears.who.PEOPLE; if n > 100 { n - 100 } else { 0 } }
+
+/// How many people were heard.
+pub fn Talk.people(t: Talk) -> u64 {
+    let long = [0u64; 8]
+    for p in ears.who.turns(t.chances) { long[p.who] += p.to - p.from }
+    let n: u64 = 0
+    for l in long { if l >= HEARD { n += 1 } }
+    n
+}
+
+/// The words of TinyASR, given to the people. `done`: nothing more will be said.
+pub fn Talk.given(t: Talk, words: [ears.text.Word], l: ears.langs.Lang, done: bool) -> Vec<ears.any.Line> {
+    ears.any.numbered(ears.talk.by_words(words, LATE, t.chances, { ws => if done { ears.whole.written(ws, l) } else { begun(ws) } }))
+}
+fn begun(ws: [ears.text.Word]) -> str {
+    let out = ""
+    for w in ws { if out.len() > 0 && !w.join { out.push(" ") }; out.push(if out.len() == 0 { ears.text.cap(w.w) } else { w.w.clone() }) }
+    out
+}
+
+fn Talk.find(t: Talk, p: ears.talk.Part) -> Option<u64> {
+    for i in 0..t.written.len() {
+        let q = t.written[i].part
+        if q.who == p.who && far(q.a, p.a) <= NEAR && far(q.b, p.b) <= NEAR { return .Some(i) }
+    }
+    .None
+}
+fn far(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The lines of a model that writes each person's part by itself. Parts written before are not written again.
+/// `Talk.hear` must have kept the sound.
+pub fn Talk.lines(mut t: Talk, write: ([f32], [(u64, u64)]) -> Vec<str>) -> Vec<ears.any.Line> {
+    let all = ears.talk.parts(t.chances, PART)
+    let new: Vec<(u64, u64)> = []
+    let which: Vec<u64> = []
+    for i in 0..all.len() {
+        if t.find(all[i]) is .Some(_) || all[i].a * 640 < t.before { continue }
+        new.push((all[i].a - t.before / 640, all[i].b - t.before / 640))
+        which.push(i)
+    }
+    let said = write(t.sound, new)
+    for j in 0..which.len() { t.written.push(Written { part: all[which[j]].clone(), words: said[j].clone() }) }
+    let words: Vec<str> = []
+    let used: Vec<Written> = []
+    for p in all {
+        let w = if t.find(p) is .Some(i) { t.written[i].words.clone() } else { "" }
+        used.push(Written { part: p.clone(), words: w.clone() })
+        words.push(w)
+    }
+    t.written = used
+    ears.any.numbered(ears.talk.lines_of(all, words))
+}

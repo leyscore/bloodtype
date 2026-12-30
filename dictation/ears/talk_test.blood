@@ -1,0 +1,53 @@
+namespace ears.talk
+
+/// Two people, from one hundredth of a second to another.
+fn two(n: u64, turns: [(u64, u64, u64)]) -> Vec<f32> {
+    let out = Vec.filled<f32>(n * PEOPLE, 0.0)
+    for t in turns { for i in t.1..t.2 { out[i * PEOPLE + t.0] = 0.9 } }
+    out
+}
+fn word(w: str, t: f64) -> ears.text.Word { ears.text.Word { w: w.clone(), t, te: t + 0.3, tw: t + 0.3, ts: Vec.new(), join: false, language: "" } }
+
+test "each word goes to the one who speaks" {
+    let c = two(400, [(0, 0, 200), (1, 200, 400)])
+    let words = [word("where", 0.5), word("is", 1.0), word("it?", 1.5), word("over", 2.4), word("there", 3.0)]
+    assert who_says(words, 0.0, c) == [0, 0, 0, 1, 1]
+    let none: Vec<ears.text.Word> = []
+    assert who_says(none, 0.0, c).len() == 0
+}
+
+test "one word at the edge does not change the person in the middle of a sentence" {
+    let c = two(400, [(0, 0, 160), (0, 190, 400), (1, 158, 175)])
+    let words = [word("where", 0.5), word("is", 1.0), word("it", 1.5), word("over", 2.4), word("there", 3.0)]
+    assert who_says(words, 0.0, c) == [0, 0, 0, 0, 0]
+}
+
+test "the sound is cut where people change, a little earlier for one who spoke over another" {
+    let c = two(1000, [(0, 0, 400), (1, 350, 700), (0, 720, 1000)])
+    let seen: Vec<(u64, u64)> = []
+    let lines = by_pieces(c, { ps => {
+        for p in ps { seen.push(p) }
+        ["one", "two", "three"].to_vec()
+    } })
+    assert seen == [(0, 103), (85, 178), (177, 253)]
+    assert lines.len() == 3
+    assert lines[1].who == 2 && lines[1].words == "two" && lines[2].who == 1
+}
+
+test "both are heard when they speak at once" {
+    let t = ears.who.turns(two(300, [(0, 0, 200), (1, 100, 300)]))
+    assert t.len() == 2
+    assert t[0].to == 200 && t[1].from == 100
+    let f = ears.who.floor(two(300, [(0, 0, 200), (1, 100, 300)]))
+    assert f[150] is .Some(0)
+    assert f[250] is .Some(1)
+}
+
+test "what one person says for long is cut at a breath" {
+    let c = two(4000, [(0, 0, 1600), (0, 1640, 1700), (0, 1750, 3000)])
+    assert parts(c, 0).len() == 1
+    let p = parts(c, 1500)
+    assert p.len() == 2
+    assert p[0].to == 1600 && p[1].from == 1640 && p[1].to == 3000
+    assert lines_of(p, ["one", "two"]).len() == 1
+}

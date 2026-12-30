@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
@@ -34,6 +35,8 @@ static struct {
     bool held, running, bar, touched, asked;
     // The tap no longer hears: the switch was turned off, or the system stopped it for good.
     volatile bool dead;
+    // When the person typed last; 0: not yet.
+    volatile uint64_t typed;
     int only;
     // The cursor of the app in front, in points from the top left of the first screen.
     CGPoint aim;
@@ -101,6 +104,7 @@ static bool ours(uint32_t key) { return key && (key == R.a || key == R.b || (R.b
 
 // True: the apps are not told.
 static bool heard(uint32_t k, bool down) {
+    if (down && !ours(k)) R.typed = now_ms();
     if (!k) { R.touched |= down; if (down && R.held) say(REACH_OTHER); return false; }
     bool again = R.down[k] == down;
     R.down[k] = down;
@@ -256,6 +260,19 @@ static NSApplicationTerminateReply (*should_quit)(id, SEL, NSApplication *);
 static NSApplicationTerminateReply quit_asked(id me, SEL name, NSApplication *app) { quits = true; return should_quit(me, name, app); }
 static void (*quit_line)(id, SEL, id);
 static void quit_chosen(id me, SEL name, id from) { quits = true; quit_line(me, name, from); }
+// The menus come from the toolkit, in English.
+static void in_french(NSMenu *menu) {
+    NSDictionary<NSString *, NSString *> *words = @{
+        @"Hide Bloodtype": @"Masquer Bloodtype", @"Hide Others": @"Masquer les autres", @"Show All": @"Tout afficher", @"Quit Bloodtype": @"Quitter Bloodtype",
+        @"Edit": @"Édition", @"Undo": @"Annuler", @"Redo": @"Rétablir", @"Cut": @"Couper", @"Copy": @"Copier", @"Paste": @"Coller", @"Select All": @"Tout sélectionner",
+        @"View": @"Présentation", @"Enter Full Screen": @"Activer le mode plein écran", @"Window": @"Fenêtre", @"Minimize": @"Placer dans le Dock", @"Zoom": @"Réduire/Agrandir", @"Close": @"Fermer",
+    };
+    if (words[menu.title]) menu.title = words[menu.title];
+    for (NSMenuItem *i in menu.itemArray) {
+        if (words[i.title]) i.title = words[i.title];
+        if (i.submenu) in_french(i.submenu);
+    }
+}
 static void see_quit(void) {
     if (should_quit) return;
     Class c = NSClassFromString(@"UiAppDelegate");
@@ -268,9 +285,9 @@ static void see_quit(void) {
         (void)n;
         NSMenu *app = NSApp.mainMenu.itemArray.firstObject.submenu;
         bool french = [NSLocale.preferredLanguages.firstObject hasPrefix:@"fr"];
+        if (french) in_french(NSApp.mainMenu);
         for (NSMenuItem *i in app.itemArray) {
             if (![i.keyEquivalent isEqualToString:@"q"]) continue;
-            if (french) i.title = @"Quitter Bloodtype";
             [app insertItemWithTitle:french ? @"Garder seulement dans la barre de menus" : @"Keep Only in Menu Bar" action:@selector(performClose:) keyEquivalent:@"" atIndex:[app indexOfItem:i]];
             [NSNotificationCenter.defaultCenter removeObserver:seen];
             seen = nil;
@@ -317,8 +334,12 @@ int32_t dictation_reach_start(uint32_t with_bar) {
     return REACH_DONE;
 }
 
+static void settled(void);
 void dictation_reach_stop(void) {
     if (!R.running) return;
+    dictation_reach_unfollow();
+    // What was asked of Chrome is taken back before leaving.
+    settled();
     if (R.tap) CGEventTapEnable(R.tap, false);
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:bar];
     if (item) { [NSStatusBar.systemStatusBar removeStatusItem:item]; item = nil; }
@@ -481,6 +502,7 @@ int32_t dictation_reach_write(const uint8_t *text, uint64_t len, uint64_t front)
 
 void dictation_reach_give_back(void) { malloc_zone_pressure_relief(NULL, 0); }
 uint32_t dictation_reach_touched(void) { bool t = R.touched; R.touched = false; return t; }
+uint32_t dictation_reach_typed(void) { uint64_t at = R.typed, now = now_ms(); return !at || now - at > UINT32_MAX ? UINT32_MAX : (uint32_t)(now - at); }
 
 uint32_t dictation_reach_scale(void) { NSScreen *s = NSScreen.mainScreen; return s ? (uint32_t)(s.backingScaleFactor * 1000) : 2000; }
 
@@ -550,6 +572,159 @@ static bool caret_of(AXUIElementRef e, CGPoint *to) {
     if (framed && box.size.height >= r.size.height) to->y = fmax(to->y, CGRectGetMinY(box) + r.size.height / 2);
     return true;
 }
+
+// What was written, looked at again. `turn`, `read` and `fresh` are under the lock; the others belong to the queue.
+static struct { dispatch_queue_t line; uint32_t turn; NSData *read; bool fresh; id field; CFIndex from, len, rest; pid_t woken; } F;
+static bool still(uint32_t turn) { pthread_mutex_lock(&R.lock); bool ok = F.turn == turn; pthread_mutex_unlock(&R.lock); return ok; }
+static NSString *letters(AXUIElementRef e, CFIndex from, CFIndex many) {
+    CFRange range = CFRangeMake(from, many);
+    AXValueRef a = AXValueCreate(kAXValueTypeCFRange, &range);
+    CFTypeRef v = NULL;
+    AXError err = AXUIElementCopyParameterizedAttributeValue(e, kAXStringForRangeParameterizedAttribute, a, &v);
+    CFRelease(a);
+    id s = err == kAXErrorSuccess ? CFBridgingRelease(v) : nil;
+    return [s isKindOfClass:NSString.class] ? s : nil;
+}
+static CFIndex letters_in(AXUIElementRef e) { id n = asked(e, kAXNumberOfCharactersAttribute); return [n isKindOfClass:NSNumber.class] ? [n longValue] : -1; }
+// Editors change some marks by themselves.
+static NSString *even(NSString *s) {
+    s = [s stringByReplacingOccurrencesOfString:@"\u00a0" withString:@" "];
+    s = [s stringByReplacingOccurrencesOfString:@"\u202f" withString:@" "];
+    return [s stringByReplacingOccurrencesOfString:@"\u2019" withString:@"'"];
+}
+static bool found(AXUIElementRef app, NSString *text) {
+    if (IsSecureEventInputEnabled()) return false;
+    id focus = asked(app, kAXFocusedUIElementAttribute);
+    if (!focus) return false;
+    AXUIElementRef e = (__bridge AXUIElementRef)focus;
+    AXUIElementSetMessagingTimeout(e, 0.3f);
+    if ([asked(e, kAXSubroleAttribute) isEqual:(__bridge id)kAXSecureTextFieldSubrole]) return false;
+    id range = asked(e, kAXSelectedTextRangeAttribute);
+    CFRange at;
+    if (!range || CFGetTypeID((__bridge CFTypeRef)range) != AXValueGetTypeID() || !AXValueGetValue((__bridge AXValueRef)range, kAXValueTypeCFRange, &at)) return false;
+    CFIndex len = (CFIndex)text.length, all = letters_in(e);
+    if (at.length || at.location < len || all < at.location) return false;
+    NSString *there = letters(e, at.location - len, len);
+    if (!there || ![even(there) isEqualToString:even(text)]) return false;
+    F.field = focus;
+    F.from = at.location - len;
+    F.len = len;
+    F.rest = all - at.location;
+    return true;
+}
+// Chrome and those made from it hide what is written from every app, until one says that it reads for somebody. That is taken back
+// as soon as the following ends, unless another app, a screen reader, had said it before.
+static bool chromes(pid_t app) {
+    NSString *name = [NSRunningApplication runningApplicationWithProcessIdentifier:app].bundleIdentifier;
+    for (NSString *one in @[ @"com.google.Chrome", @"org.chromium.Chromium", @"com.brave.Browser", @"com.microsoft.edgemac", @"com.vivaldi.Vivaldi", @"com.operasoftware.Opera", @"company.thebrowser." ]) if ([name hasPrefix:one]) return true;
+    return false;
+}
+static void sleep_again(void) {
+    if (!F.woken) return;
+    AXUIElementRef a = AXUIElementCreateApplication(F.woken);
+    AXUIElementSetMessagingTimeout(a, 0.3f);
+    AXUIElementSetAttributeValue(a, CFSTR("AXEnhancedUserInterface"), kCFBooleanFalse);
+    CFRelease(a);
+    F.woken = 0;
+}
+// The system may end this app without `stop`: as the person signs out, or with a signal.
+void dictation_reach_unfollow(void);
+static void settled(void);
+static void caught(int unused) { (void)unused; }
+static void see_end(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; dictation_reach_unfollow(); settled(); }];
+        static dispatch_source_t told;
+        told = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        dispatch_source_set_event_handler(told, ^{ dictation_reach_unfollow(); settled(); signal(SIGTERM, SIG_DFL); kill(getpid(), SIGTERM); });
+        dispatch_resume(told);
+        // Not SIG_IGN, which the programs that this one starts would keep.
+        signal(SIGTERM, caught);
+    });
+}
+static void wake(AXUIElementRef a, pid_t app) {
+    if (F.woken == app) return;
+    id on = asked(a, CFSTR("AXEnhancedUserInterface"));
+    if ([on isKindOfClass:NSNumber.class] && [on boolValue]) return;
+    // It may answer with an error and do it all the same.
+    see_end();
+    AXUIElementSetAttributeValue(a, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+    F.woken = app;
+}
+void dictation_reach_follow(const uint8_t *text, uint64_t len) {
+    pid_t app = (pid_t)dictation_reach_front();
+    pthread_mutex_lock(&R.lock);
+    uint32_t turn = ++F.turn;
+    F.read = nil;
+    F.fresh = false;
+    pthread_mutex_unlock(&R.lock);
+    if (!app || !len || len > 32768 || !AXIsProcessTrusted()) return;
+    if (!F.line) F.line = dispatch_queue_create("bloodtype.follow", DISPATCH_QUEUE_SERIAL);
+    NSString *s = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+    if (!s) return;
+    dispatch_async(F.line, ^{
+        @autoreleasepool {
+            F.field = nil;
+            if (F.woken != app) sleep_again();
+            bool chrome = chromes(app);
+            AXUIElementRef a = AXUIElementCreateApplication(app);
+            AXUIElementSetMessagingTimeout(a, 0.3f);
+            // The app takes a moment to have written it all.
+            static const useconds_t waits[] = { 150000, 250000, 500000, 900000, 1200000, 1500000 };
+            for (int i = 0; i < (chrome ? 6 : 4); i++) {
+                usleep(waits[i]);
+                if (!still(turn) || found(a, s)) break;
+                // The apps made with Electron say what they hold only once they are asked to.
+                if (i == 0 && chrome) wake(a, app);
+                else if (i == 0) AXUIElementSetAttributeValue(a, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+            }
+            if (!F.field) sleep_again();
+            CFRelease(a);
+        }
+    });
+}
+void dictation_reach_reread(void) {
+    if (!F.line) return;
+    pthread_mutex_lock(&R.lock);
+    uint32_t turn = F.turn;
+    pthread_mutex_unlock(&R.lock);
+    dispatch_async(F.line, ^{
+        @autoreleasepool {
+            if (!F.field || !still(turn) || IsSecureEventInputEnabled()) return;
+            AXUIElementRef e = (__bridge AXUIElementRef)F.field;
+            CFIndex all = letters_in(e), many = all - F.rest - F.from;
+            if (all < 0) return;
+            if (many > F.len + 64) many = F.len + 64;
+            NSString *s = many > 0 ? letters(e, F.from, many) : @"";
+            if (!s) return;
+            pthread_mutex_lock(&R.lock);
+            if (F.turn == turn) { F.read = [s dataUsingEncoding:NSUTF8StringEncoding]; F.fresh = true; }
+            pthread_mutex_unlock(&R.lock);
+        }
+    });
+}
+uint64_t dictation_reach_reading(uint8_t *to, uint64_t cap) {
+    uint64_t got = 0;
+    pthread_mutex_lock(&R.lock);
+    if (F.fresh && F.read.length <= cap) { memcpy(to, F.read.bytes, F.read.length); got = F.read.length + 1; }
+    F.fresh = false;
+    F.read = nil;
+    pthread_mutex_unlock(&R.lock);
+    return got;
+}
+uint32_t dictation_reach_follows(void) { return 1; }
+void dictation_reach_unfollow(void) {
+    pthread_mutex_lock(&R.lock);
+    F.turn++;
+    F.read = nil;
+    F.fresh = false;
+    pthread_mutex_unlock(&R.lock);
+    if (F.line) dispatch_async(F.line, ^{ @autoreleasepool { F.field = nil; sleep_again(); } });
+}
+
+static void settled(void) { if (F.line) { dispatch_group_t g = dispatch_group_create(); dispatch_group_async(g, F.line, ^{}); dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)); } }
+
 void dictation_reach_aim(uint32_t fresh) {
     pid_t app = (pid_t)dictation_reach_front();
     pthread_mutex_lock(&R.lock);

@@ -13,6 +13,12 @@ pub shareable extern service Native {
     priv fn front_name(mut to: [u8]) -> u64 = "dictation_reach_front_name"
     priv fn write(text: [u8], front: u64) -> i32 = "dictation_reach_write"
     priv fn touched() -> u32 = "dictation_reach_touched"
+    priv fn typed() -> u32 = "dictation_reach_typed"
+    priv fn follow(text: [u8]) = "dictation_reach_follow"
+    priv fn reread() = "dictation_reach_reread"
+    priv fn reading(mut to: [u8]) -> u64 = "dictation_reach_reading"
+    priv fn follows() -> u32 = "dictation_reach_follows"
+    priv fn unfollow() = "dictation_reach_unfollow"
     priv fn give_back() = "dictation_reach_give_back"
     priv fn scale() -> u32 = "dictation_reach_scale"
     priv fn float(rgba: [u8], w: u32, h: u32, touch: u32, x: i32, up: i32) = "dictation_reach_float"
@@ -96,6 +102,21 @@ pub fn write(text: str, place: u64) -> Option<Refused> needs { Native } { let t 
 
 /// Whether the person typed since the last time this was asked.
 pub fn touched() -> bool needs { Native } { Native.touched() != 0 }
+
+/// How long ago the person typed, in milliseconds.
+pub fn typed() -> u32 needs { Native } { Native.typed() }
+/// Whether what was written can be looked at in other apps on this system.
+pub fn can_follow() -> bool needs { Native } { Native.follows() != 0 }
+/// From now on `reread` looks at the place where `text` was just written, and at nothing else; `reading` tells later what is
+/// there. Fields that hold a password, and those that do not say what is before their cursor, are left alone.
+pub fn follow(text: str) needs { Native } { let t = std.bytes.of_str(text); Native.follow(t.view_of()) }
+pub fn reread() needs { Native } { Native.reread() }
+pub fn reading() -> Option<str> needs { Native } {
+    let b = Vec.filled<u8>(65536, 0)
+    let n = Native.reading(mut b)
+    if n == 0 { .None } else { .Some(std.text.from_utf8_lossy(b[..n - 1])) }
+}
+pub fn unfollow() needs { Native } { Native.unfollow() }
 
 /// What was freed goes back to the system, that keeps it for later otherwise.
 pub fn give_back() needs { Native } { Native.give_back() }
